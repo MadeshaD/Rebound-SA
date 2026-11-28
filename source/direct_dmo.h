@@ -1,6 +1,7 @@
 // In-place DirectSound effect. The game retains its playback clock, voice
 // allocation, 3D position, pause, pitch and volume. No second dry output.
 #include "sdk_direct.h"
+#include "external_filter.h"
 namespace directfx {
 constexpr GUID cls={0x597def5e,0x678b,0x4808,{0x9d,0x28,0xae,0x79,0x24,0x36,0xf4,0x36}};
 constexpr GUID controlId={0xb4e10697,0xa0df,0x48e6,{0xb7,0x43,0x20,0xa9,0x88,0x9b,0xec,0x11}};
@@ -20,6 +21,7 @@ std::atomic<bool> attached[64]{},waterAttached[64]{};
 HANDLE activation=INVALID_HANDLE_VALUE;
 immersion::DirectApi api;
 std::atomic<bool> ready{},streamActive{},streamWet{};
+std::atomic<float> parkedLow{1},parkedHigh{1};
 constexpr int streamSlot=64,waterOnlyBase=65;
 bool isAmbientStream(){
     // CAEAudioHardware's active streaming track ID in the validated 1.0 US layout.
@@ -37,6 +39,7 @@ class Effect final: public IMediaObject, public IMediaObjectInPlace, public Cont
     float visibility=1.f;
     immersion::Transmission water;
     std::unique_ptr<immersion::Stream> radio;
+    ExternalWall parkedWall;
     AirPath atmosphere;float distance=0;
     bool counted=false,waterOnly=false;
     unsigned generation{};
@@ -104,6 +107,10 @@ public:
             if(input.wFormatTag==WAVE_FORMAT_IEEE_FLOAT)
                 radio->process(reinterpret_cast<float*>(data),n,wet,ambient,flags==DMO_INPLACE_ZERO);
             else radio->process(reinterpret_cast<short*>(data),n,wet,ambient,flags==DMO_INPLACE_ZERO);
+            const float lo=ambient?1.f:parkedLow.load(), hi=ambient?1.f:parkedHigh.load();
+            if(input.wFormatTag==WAVE_FORMAT_IEEE_FLOAT)
+                parkedWall.process(reinterpret_cast<float*>(data),n,2,rate,lo,hi);
+            else parkedWall.process(reinterpret_cast<short*>(data),n,2,rate,lo,hi);
             streamWet=!ambient && wet>.005f;
             return S_OK;
         }

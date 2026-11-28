@@ -5,6 +5,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <mmsystem.h>
+#include <tlhelp32.h>
+#include <type_traits>
 #include <dsound.h>
 #include <dshow.h>
 #include <mmreg.h>
@@ -1229,6 +1231,11 @@ HRESULT WINAPI play(IDirectSoundBuffer* b,uintptr_t channel,DWORD flags) {
     return hr;
 }
 
+#include "external_geometry.h"
+#include "external_bass.h"
+#include "external_openal.h"
+#include "external_imports.h"
+
 struct MixBuses {
     float *mono,*side,*room,*fieldMono;
     void add(int i,const std::array<float,4>& v,float gain=1.f){
@@ -1556,6 +1563,7 @@ void render(short* out,SteamReturn& steam,SteamReturn (&emit)[2], SoundField& fi
         field.spatialize(roomIn,view,enabled?1.f:0.f,blend);
     }
     if(state<0){std::fill_n(out,frames*2,0);return;}
+    if constexpr(!Player)bass3d::mix(input,stereoSide,frames);
     float diffuseTarget=diffusionPercent.load()*.01f;
     float coverTarget=coverPercent.load()*.01f;
     float axialTarget=std::clamp((spanMetres.load()-24)/82.f,0.f,1.f);
@@ -1871,6 +1879,15 @@ void writeStatus(bool force=false){
     if(!file)return;
     std::fprintf(file,"t=%lu area=%d stadium=%d stadiumModel=%d acousticsActive=%d outputReady=%d outputError=%u\n",
         now,currentArea,int(stadiumActive),stadiumModel,int(enclosure.load()>=0),int(ready.load()),outputError.load());
+    unsigned alSources=0, alSends=0, alBlocked=0, bassStreams=0;
+    for(const auto& source:al3d::sources)if(source.room){
+        ++alSources;alSends+=source.attached;alBlocked+=source.filter>0;
+    }
+    AcquireSRWLockShared(&bass3d::lock);
+    for(const auto& source:bass3d::channels)bassStreams+=source.handle && source.running;
+    ReleaseSRWLockShared(&bass3d::lock);
+    std::fprintf(file,"  external imports=%u openalSources=%u openalWet=%u openalWetStarts=%u openalOccluded=%u bass3DPlaying=%u parkedRadio=%d radioLow=%.3f radioHigh=%.3f\n",
+        externalAudio::installed,alSources,alSends,al3d::wetStarts,alBlocked,bassStreams,int(parkedOwner!=0),directfx::parkedLow.load(),directfx::parkedHigh.load());
     std::fprintf(file,"  SDK directSimulation=%d directFactory=%d reverb=%d ambisonicsDecoder=%d HRTF=%d DopplerHook=%d radioHook=%d\n",
         int(live::started),int(directfx::ready.load() && directfx::activation!=INVALID_HANDLE_VALUE),int(sdkReverbReady.load()),
         int(fieldReady.load()),int(hrtfReady.load()),int(alternativePitch),int(radioHook));
@@ -1900,7 +1917,7 @@ void loadSettings(){
     if(logging && !wasLogging){
         logPath=iniPath.substr(0,iniPath.size()-4)+L".log";
         if(FILE* file=_wfopen(logPath.c_str(),L"w")){
-            std::fputs("Rebound.SA 0.67\nStatus every 5 seconds. Counters are cumulative for this game session.\n",file);
+            std::fputs("Rebound.SA 0.68\nStatus every 5 seconds. Counters are cumulative for this game session.\n",file);
             std::fclose(file);
         }
     }
@@ -2017,6 +2034,7 @@ void __fastcall restartSoundEffects(uintptr_t engine,void*){
     }
     retiredField={};retiredBus={};
     ++sceneGeneration;
+    parkedRadio(false,0);bass3d::tick(false,GetTickCount());al3d::tick(false,GetTickCount());
     ReleaseSRWLockExclusive(&voiceLock);
     AcquireSRWLockExclusive(&sceneLock);sceneView=SceneView{};ReleaseSRWLockExclusive(&sceneLock);
     // Attachment flags describe a real buffer and are replaced on allocation.
@@ -2031,6 +2049,7 @@ void __fastcall restartSoundEffects(uintptr_t engine,void*){
 }
 void frame() {
     gameThread=GetCurrentThreadId();
+    externalAudio::scan(GetTickCount());
     priorFrame();
     static bool reloadHeld=false;
     DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
@@ -2096,7 +2115,8 @@ void frame() {
     }
     stadiumActive=ped && inStadium(currentArea,now);
     if ((!interiors && currentArea!=0 && !stadiumActive) || !ped) {
-        enclosure=-1;earValid=false;last=now-100;writeStatus();return;
+        enclosure=-1;earValid=false;last=now-100;
+        parkedRadio(false,now);bass3d::tick(false,now);al3d::tick(false,now);writeStatus();return;
     }
     if(alternativePitch)updateEar();
     if (enclosure.load()<0 || now-last>=100) {
@@ -2111,7 +2131,9 @@ void frame() {
             ReleaseSRWLockExclusive(&sceneLock);
         }
     }
-    if (enclosure.load()>=0) updateSources(now);
+    bool acoustic=enclosure.load()>=0;
+    if(acoustic)updateSources(now);
+    parkedRadio(acoustic,now);bass3d::tick(acoustic,now);al3d::tick(acoustic,now);
     writeStatus();
 }
 bool matches(uintptr_t addr,const char* sig,size_t size) {
