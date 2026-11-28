@@ -1,3 +1,5 @@
+<img width="1920" alt="Rebound Logo" src="https://github.com/user-attachments/assets/fb992ec4-18e6-43e6-9dfd-33ee1a4c5703" />
+
 # Rebound - spatial audio for GTA San Andreas
 
 **Rebound** is a plugin that adds dynamic echoes, reverberation, and spatial audio processing to the game using the Steam Audio library. Sound can change depending on the positions of its sources and the surrounding geometry.
