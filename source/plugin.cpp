@@ -260,6 +260,11 @@ bool transitionLayout{};
 bool isPedSpeech(short bank,unsigned event){
     return (bank>=20 && bank<=25) || event==0x34 || event==0x35;
 }
+Vec gameAudioPosition(const Vec& world){
+    Vec relative{};
+    reinterpret_cast<void(__cdecl*)(Vec*,const Vec*)>(0x4D80B0)(&relative,&world);
+    return relative;
+}
 // GTA computes distance attenuation before assigning hardware voices.
 void __fastcall calculateWorldVolume(uintptr_t sound,void*){
     auto& distanceScale=*reinterpret_cast<float*>(sound+0x18);
@@ -269,10 +274,9 @@ void __fastcall calculateWorldVolume(uintptr_t sound,void*){
               ? speechRangeScale.load() : rangeScale.load();
     const bool world=!(read<unsigned short>(sound+0x56)&65);
     if(world && event==entryExitDoor && playerPed && transitionLayout && read<uintptr_t>(0x96A7D4)){
-        Vec pos=read<Vec>(sound+0x24),player{},relative{};
+        Vec pos=read<Vec>(sound+0x24),player{};
         reinterpret_cast<void(__cdecl*)(Vec*,int)>(0x56E010)(&player,-1);
-        reinterpret_cast<void(__cdecl*)(Vec*,const Vec*)>(0x4D80B0)(&relative,&pos);
-        scale*=doorwayRollOff(magnitude(difference(player,pos)),magnitude(relative));
+        scale*=doorwayRollOff(magnitude(difference(player,pos)),magnitude(gameAudioPosition(pos)));
     }
     bool extend=world && original>0 && std::isfinite(original*scale) && scale!=1.f;
     if(extend)distanceScale=original*scale;
@@ -612,16 +616,16 @@ float facingLoss(uintptr_t sound,Vec pos){
     float cosine=std::clamp((toward.x*forward.x+toward.y*forward.y+toward.z*forward.z)/len,-1.f,1.f);
     return (event==0x5f?4.f:3.f)*(1-cosine);
 }
-struct Source {
+#include "route_state.h"
+struct Source : RouteState {
     EmitterGeometry geometry{};
     float roomSend{}, entrance{}, surface{}, connection{};
     int id=-1;
     DWORD checked{};
     bool panel{};
     unsigned event{};
-    float route{},send{},targetLoss{},loss{},pan{},shadow{};
-    Vec pos{}, lastVisible{}, entry{}, exit{};
-    bool haveVisible{}, haveRoute{};
+    float send{},targetLoss{},loss{};
+    Vec pos{};
     DWORD seen{};
 };
 std::atomic<bool> engineVoice[64]{};
@@ -667,12 +671,11 @@ void __fastcall sourcePosition(uintptr_t hw,void*,int base,int index,const Vec* 
     if(original && hw==hardware && slot>=0 && slot<64 && GetCurrentThreadId()==gameThread){
         const Source& src=sources[slot];
         if(src.id>=0 && src.panel && directOcclusion && enclosure>=0){
-            reinterpret_cast<void (__cdecl*)(Vec*,const Vec*)>(0x4D80B0)(&panelPosition,&src.pos);
+            panelPosition=gameAudioPosition(src.pos);
             original=&panelPosition;
         }
         if(directOcclusion && src.id>=0 && src.route>0 && enclosure>=0 && GetTickCount()-src.checked<500){
-            Vec portal=src.entry;
-            reinterpret_cast<void (__cdecl*)(Vec*,const Vec*)>(0x4D80B0)(&routed,&portal);
+            routed=gameAudioPosition(src.entry);
             float len=magnitude(routed),radius=magnitude(*original);
             if(len>.1f && std::isfinite(len+radius)){
                 const float weight=src.shadow;
@@ -826,12 +829,11 @@ void __fastcall sourceVolume(uintptr_t hw,void*,int base,int index,float db,int 
 
 // Collision queries run once the main game update has returned. Audio
 // callbacks only copy the current position and consume the cached result.
-unsigned trailCount{};
+#include "world_routing.h"
 void updateSources(DWORD now) {
     static unsigned next=0;
     // Recent listener positions supply actual points inside passages of arbitrary orientation.
-    static Vec trail[16]{};
-    static unsigned head=0;
+    auto& head=trailHead;
     unsigned& count=trailCount;
     auto separation=[](Vec a,Vec b){return magnitude({a.x-b.x,a.y-b.y,a.z-b.z});};
     float moved=count?separation(listener,trail[(head+15)%16]):1000.f;
@@ -878,32 +880,13 @@ void updateSources(DWORD now) {
             auto trace=[&](Vec o,Vec dir,float range){--budget;return distance(o,dir,range);};
             float transmitted=.035f, highRatio=1.f;
             const float emitterRadius=src.geometry.floorImpact?.14f:.85f;
-            if(src.event==entryExitDoor){src.shadow=0.f;}else if(live::started && metres>.05f){
-                auto result=live::query(pos,metres>1.5f,emitterRadius,budget);
-                visibility=sdkGain(result.occlusion);
-                src.shadow=1.f-visibility;
-                transmitted=std::clamp((result.transmission[0]+result.transmission[1]+result.transmission[2])/3.f,.001f,1.f);
-                std::copy_n(result.transmission,3,materialBands);
-                float broadband=1-src.shadow+src.shadow*transmitted;
-                highRatio=std::clamp((1-src.shadow+src.shadow*result.transmission[2])/broadband,.12f,1.f);
-            }else if(metres>1.5f) {
-                // Sample the projected source disc. Keep both ray endpoints on
-                // their own side of thin occluders near the listener.
-                float xy=std::hypot(d.x,d.y);
-                Vec side=xy>.001f?Vec{-d.y/xy,d.x/xy,0}:Vec{1,0,0};
-                Vec up{-side.y*d.z/metres,side.x*d.z/metres,xy/metres};
-                int blocked=0;
-                for(auto uv : {std::pair<float,float>{0,0},{1,0},{-1,0},{0,1},{0,-1}}){
-                    Vec ray{d.x+emitterRadius*(side.x*uv.first+up.x*uv.second),
-                            d.y+emitterRadius*(side.y*uv.first+up.y*uv.second),
-                            d.z+emitterRadius*up.z*uv.second};
-                    float len=magnitude(ray);
-                    blocked+=trace(listener,{ray.x/len,ray.y/len,ray.z/len},len)<len-.06f;
-                }
-                src.shadow=blocked*.2f;
-            } else src.shadow=obstruction(listener,pos,trace);
-            tracingDirect=false; // Subsequent rays measure the surrounding geometry.
-            if(src.shadow==0.f){src.haveVisible=true;src.lastVisible=listener;}
+            measureDirect(src,pos,d,metres,emitterRadius,src.event==entryExitDoor,budget,materialBands,trace);
+            if(src.event!=entryExitDoor && live::started && metres>.05f){
+                visibility=1.f-src.shadow;
+                transmitted=std::clamp((materialBands[0]+materialBands[1]+materialBands[2])/3.f,.001f,1.f);
+                float broadband=visibility+src.shadow*transmitted;
+                highRatio=std::clamp((visibility+src.shadow*materialBands[2])/broadband,.12f,1.f);
+            }
             Vec right=read<Vec>(0xB6F028+0x974);
             src.pan=std::clamp((d.x*right.x+d.y*right.y+d.z*right.z)/std::max(metres,1.f),-1.f,1.f);
             // Measure confinement at the emitter, including open streets with facing walls.
@@ -949,83 +932,11 @@ void updateSources(DWORD now) {
             // Some material-transmitted energy still excites the indirect field when the
             // budgeted corner search misses. The room path is an energy envelope.
             float transfer=(1.f-src.shadow)+src.shadow*std::sqrt(transmitted);
-            float horizontal=std::hypot(d.x,d.y);
+            bool narrow=findRoute(src,pos,d,metres,right,budget,trace);
             src.targetLoss=-20.f*std::log10(std::max(.001f,1-src.shadow+src.shadow*transmitted));
-            if(src.shadow>.05f && metres<.5f*sourceRadius && horizontal>.3f){
-                Vec unit{d.x/metres,d.y/metres,d.z/metres};
-                Vec side{-d.y/horizontal,d.x/horizontal,0};
-                Hit nearFace{},farFace{};
-                void* nearObject{};void* farObject{};
-                budget-=2;
-                bool hitNear=castRay(listener,pos,nearFace,nearObject);
-                bool hitFar=castRay(pos,listener,farFace,farObject);
-                float nearHit=hitNear?dot3(difference(nearFace.point,listener),unit):metres;
-                float farHit=hitFar?dot3(difference(farFace.point,listener),unit):0.f;
-                float entry=std::max(0.f,std::min(nearHit,farHit)-.45f);
-                float exit=std::min(metres,std::max(nearHit,farHit)+.45f);
-                bool narrowDetour=false;
-                auto bend=[&](float at,float offset){
-                    return Vec{listener.x+unit.x*at+side.x*offset,
-                               listener.y+unit.y*at+side.y*offset,listener.z+unit.z*at};
-                };
-                auto clear=[&](Vec a,Vec b){
-                    Vec delta{b.x-a.x,b.y-a.y,b.z-a.z};float len=magnitude(delta);
-                    return len<.005f || trace(a,{delta.x/len,delta.y/len,delta.z/len},len)>=len-.025f;
-                };
-                // A T junction often has a shorter L-shaped route than a symmetric detour.
-                // Use the shortest verified polyline, including the final leg to the emitter.
-                float best=1e9f,bestPan=src.pan,bestExtra=0;
-                auto length=[](Vec a,Vec b){return magnitude({a.x-b.x,a.y-b.y,a.z-b.z});};
-                Vec chosenA{},chosenB{};
-                auto consider=[&](Vec a,Vec b,bool narrow){
-                    float first=length(a,listener);
-                    float total=first+length(a,b)+length(b,pos);
-                    if(budget<3 || first<.15f || total>=best || !clear(listener,a) || !clear(a,b) || !clear(b,pos))return;
-                    chosenA=a;chosenB=b;best=total;bestExtra=std::max(0.f,total-metres);
-                    bestPan=std::clamp(((a.x-listener.x)*right.x+(a.y-listener.y)*right.y+
-                                        (a.z-listener.z)*right.z)/first,-1.f,1.f);
-                    narrowDetour=narrow;
-                };
-                if(src.haveRoute)consider(src.entry,src.exit,false);
-                Vec edge{};
-                if(hitNear && hitFar && outsideCorner(nearFace.point,nearFace.normal,farFace.point,farFace.normal,listener,pos,edge))
-                    consider(edge,edge,false);
-                if(src.haveVisible)consider(src.lastVisible,src.lastVisible,false);
-                // Narrow posts: search both nearby edges before spending rays on player history.
-                for(float offset:{.55f,-.55f,1.2f,-1.2f}){
-                    Vec a=bend(entry,offset),b=bend(exit,offset);
-                    consider(a,b,exit-entry<3.5f);
-                }
-                if(src.haveVisible && length(src.lastVisible,pos)<150){
-                    for(unsigned age : {2u,4u,7u,11u,15u}){
-                        if(age>=count)break;
-                        Vec waypoint=trail[(head+15-age)%16];
-                        consider(waypoint,src.lastVisible,false);
-                    }
-                }
-                // An opening under a raised panel or over a low barrier can be vertical.
-                for(float dz : {-.8f,1.1f}){
-                    Vec a=bend(entry,0),b=bend(exit,0);a.z+=dz;b.z+=dz;
-                    consider(a,b,true);
-                }
-                float midZ=(listener.z+pos.z)*.5f;
-                for(Vec corner : {Vec{pos.x,listener.y,midZ},Vec{listener.x,pos.y,midZ}})
-                    consider(corner,corner,false);
-                for(float offset : {1.f,-1.f,2.5f,-2.5f,6.f,-6.f,14.f,-14.f,26.f,-26.f}){
-                    consider(bend(entry,offset),bend(exit,offset),std::abs(offset)<=2.5f && exit-entry<3.5f);
-                    Vec corner=bend(.5f*(entry+exit),offset);consider(corner,corner,false);
-                }
-                if(best<1e9f){
-                    src.haveRoute=true;src.entry=chosenA;src.exit=chosenB;
-                    float reach=1.f/(1.f+.09f*bestExtra);
-                    src.pan+=src.shadow*(bestPan-src.pan);
-                    transfer+=(1.f-transfer)*reach;src.route=.9f*src.shadow*reach;
-                }
-                
-                if(narrowDetour)src.targetLoss*=.3f;
-            }
+            if(narrow)src.targetLoss*=.3f;
             if(src.route>0){
-                // The direct and diffracted energies are represented by one native voice.
+                transfer+=(1.f-transfer)*src.route/(.9f*src.shadow);
                 float direct=std::pow(10.f,-src.targetLoss/20.f);
                 src.targetLoss=-20.f*std::log10(std::min(1.f,std::hypot(direct,src.route)));
             }
@@ -1879,15 +1790,17 @@ void writeStatus(bool force=false){
     if(!file)return;
     std::fprintf(file,"t=%lu area=%d stadium=%d stadiumModel=%d acousticsActive=%d outputReady=%d outputError=%u\n",
         now,currentArea,int(stadiumActive),stadiumModel,int(enclosure.load()>=0),int(ready.load()),outputError.load());
-    unsigned alSources=0, alSends=0, alBlocked=0, bassStreams=0;
+    unsigned alSources=0, alSends=0, alBlocked=0, bassStreams=0,bassRoutes=0,alRoutes=0;
     for(const auto& source:al3d::sources)if(source.room){
-        ++alSources;alSends+=source.attached;alBlocked+=source.filter>0;
+        alRoutes+=source.redirected;++alSources;alSends+=source.attached;alBlocked+=source.appliedLow<1 || source.appliedHigh<1;
     }
     AcquireSRWLockShared(&bass3d::lock);
-    for(const auto& source:bass3d::channels)bassStreams+=source.handle && source.running;
+    for(const auto& source:bass3d::channels)if(source.handle && source.running){
+        ++bassStreams;bassRoutes+=source.route.route>0;
+    }
     ReleaseSRWLockShared(&bass3d::lock);
-    std::fprintf(file,"  external imports=%u openalSources=%u openalWet=%u openalWetStarts=%u openalOccluded=%u bass3DPlaying=%u parkedRadio=%d radioLow=%.3f radioHigh=%.3f\n",
-        externalAudio::installed,alSources,alSends,al3d::wetStarts,alBlocked,bassStreams,int(parkedOwner!=0),directfx::parkedLow.load(),directfx::parkedHigh.load());
+    std::fprintf(file,"  external imports=%u openalSources=%u openalWet=%u openalWetStarts=%u openalOccluded=%u bass3DPlaying=%u parkedRadio=%d radioLow=%.3f radioHigh=%.3f bassRoutes=%u openalRoutes=%u radioRoute=%d radioPan=%.3f\n",
+        externalAudio::installed,alSources,alSends,al3d::wetStarts,alBlocked,bassStreams,int(parkedOwner!=0),directfx::parkedLow.load(),directfx::parkedHigh.load(),bassRoutes,alRoutes,int(parkedRoute.route>0),directfx::parkedPan.load());
     std::fprintf(file,"  SDK directSimulation=%d directFactory=%d reverb=%d ambisonicsDecoder=%d HRTF=%d DopplerHook=%d radioHook=%d\n",
         int(live::started),int(directfx::ready.load() && directfx::activation!=INVALID_HANDLE_VALUE),int(sdkReverbReady.load()),
         int(fieldReady.load()),int(hrtfReady.load()),int(alternativePitch),int(radioHook));
@@ -1917,7 +1830,7 @@ void loadSettings(){
     if(logging && !wasLogging){
         logPath=iniPath.substr(0,iniPath.size()-4)+L".log";
         if(FILE* file=_wfopen(logPath.c_str(),L"w")){
-            std::fputs("Rebound.SA 0.68\nStatus every 5 seconds. Counters are cumulative for this game session.\n",file);
+            std::fputs("Rebound.SA 0.71\nStatus every 5 seconds. Counters are cumulative for this game session.\n",file);
             std::fclose(file);
         }
     }

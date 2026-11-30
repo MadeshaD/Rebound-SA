@@ -14,8 +14,11 @@ using DWORD=uint32_t;
 std::atomic<unsigned> gameThread{1};
 unsigned GetCurrentThreadId(){return 1;}
 DWORD GetTickCount(){return 12000;}
-struct Vec{float x,y,z;};struct Path{float low,high;};
-float gain=1;Path externalPath(Vec){return {gain,gain};}
+struct Vec{float x,y,z;};struct ExternalPath{float low=1,high=1;};
+#include "../route_state.h"
+float gain=1;bool detour=false;
+ExternalPath externalPath(Vec,RouteState& state){state.route=detour?.7f:0;return {gain,gain};}
+Vec routedPosition(Vec p,const RouteState& state){return state.route>0?Vec{2,0,0}:p;}
 std::atomic<int> decayMs{750},decayPercent{100},echoDelayMs{0},preDelayMs{0},enclosure{820};
 std::atomic<bool> wallEcho{true},lateReverb{true};std::atomic<float> wet{1};
 bool directOcclusion=true;
@@ -33,7 +36,13 @@ double render(bool spatial,bool echo,bool reverb,float opening){
     alBufferData(b,AL_FORMAT_MONO16,impulse,sizeof impulse,48000);
     assigned(s,AL_BUFFER,b);assigned(s,AL_SOURCE_RELATIVE,!spatial);alSource3f(s,AL_POSITION,0,0,-2);
     played(s);auto src=find(current(false),s);assert(src && src->attached==(spatial&&(echo||reverb)));
-    assert((src->filter>0)==(spatial&&opening<.5f));
+    if(spatial){
+        detour=true;update(*src,true,12001);Vec p{};alGetSource3f(s,AL_POSITION,&p.x,&p.y,&p.z);assert(p.x==2);
+        float moved[]={0,0,-3};positionedVector(s,AL_POSITION,moved);update(*src,true,12002);assert(src->world.z==-3);
+        detour=false;update(*src,true,12003);alGetSource3f(s,AL_POSITION,&p.x,&p.y,&p.z);assert(p.x==0 && p.z==-3);
+        positioned(s,AL_POSITION,0,0,-2);
+    }
+    assert((src->appliedLow<1 || src->appliedHigh<1)==(spatial&&opening<.5f));
     static float samples[48000*2];auto renderSamples=reinterpret_cast<LPALCRENDERSAMPLESSOFT>(alcGetProcAddress(d,"alcRenderSamplesSOFT"));
     renderSamples(d,samples,48000);
     double tail=0,dry=0;for(int i=0;i<96000;i++)(i<2400?dry:tail)+=samples[i]*samples[i];
@@ -55,6 +64,7 @@ int main(){
     bind(al3d::sourceI,"alSourcei");
     bind(al3d::source3I,"alSource3i");
     bind(al3d::getI,"alGetSourcei");
+    bind(al3d::set3F,"alSource3f");
     bind(al3d::get3F,"alGetSource3f");
     bind(al3d::genSlots,"alGenAuxiliaryEffectSlots");
     bind(al3d::genEffects,"alGenEffects");

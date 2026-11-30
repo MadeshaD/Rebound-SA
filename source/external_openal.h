@@ -26,11 +26,16 @@ struct RoomState {
     float gain=-1;
 };
 RoomState rooms[8];
+void (__cdecl *setFV)(unsigned,int,const float*);
+void (__cdecl *set3F)(unsigned,int,float,float,float);
 struct Source {
+    RouteState route{};
+    Vec world{},applied{};
+    bool redirected{};
+    float appliedLow=1,appliedHigh=1;
     RoomState* room{};
     unsigned id{};
     bool hostFilter{},hostSend{},attached{};
-    int filter{};
     float baseGain=1,baseHigh=1;
     bool lowPass{};
     DWORD checked{};
@@ -91,10 +96,24 @@ void __cdecl destroyed(void* ctx){
     }
     destroy(ctx);
 }
+void __cdecl positioned(unsigned id,int param,float x,float y,float z){
+    if(param==0x1004 && mainThread())if(auto s=find(current(false),id)){
+        s->world={x,y,z};
+        if(s->redirected){
+            s->applied=routedPosition(s->world,s->route);
+            set3F(id,param,s->applied.x,s->applied.y,s->applied.z);return;
+        }
+    }
+    set3F(id,param,x,y,z);
+}
+void __cdecl positionedVector(unsigned id,int param,const float* values){
+    if(param==0x1004 && values)positioned(id,param,values[0],values[1],values[2]);
+    else setFV(id,param,values);
+}
 void __cdecl assigned(unsigned id,int param,int value){
     sourceI(id,param,value);
     if(mainThread() && param==0x20005)if(auto s=find(current(false),id)){
-        s->hostFilter=value!=0;s->filter=0;s->checked=0;
+        s->hostFilter=value!=0;s->checked=0;s->appliedLow=s->appliedHigh=1;
         s->lowPass=false;s->baseGain=s->baseHigh=1.f;
         if(value && isFilter(unsigned(value))){
             int type=0;getFilterI(unsigned(value),0x8001,&type);
@@ -154,24 +173,28 @@ void update(Source& s,bool running,DWORD now){
     if(!s.hostSend && s.room->send>=0 && send!=s.attached){
         source3I(s.id,0x20006,send?int(s.room->slot):0,s.room->send,0);s.attached=send;
     }
-    if((s.hostFilter && !s.lowPass) || !s.room->scratchFilter)return;
-    int level=0;
+    ExternalPath path{};
     if(spatial && directOcclusion){
         Vec p{};get3F(s.id,0x1004,&p.x,&p.y,&p.z);
-        auto path=externalPath(p);
-        level=int(std::clamp(1.f-(path.low+path.high)*.5f,0.f,1.f)*15+.5f);
+        if(!s.redirected || p.x!=s.applied.x || p.y!=s.applied.y || p.z!=s.applied.z)s.world=p;
+        path=externalPath(s.world,s.route);
+    }else s.route={};
+    if(s.route.route>0 || s.redirected){
+        s.applied=routedPosition(s.world,s.route);
+        set3F(s.id,0x1004,s.applied.x,s.applied.y,s.applied.z);
+        s.redirected=s.route.route>0;
     }
-    if(level!=s.filter){
-        // EFX copies the filter properties at assignment time. This also restores
-        // the owner's original low-pass even if its temporary filter was deleted.
+    if((!s.hostFilter || s.lowPass) && s.room->scratchFilter &&
+       (path.low!=s.appliedLow || path.high!=s.appliedHigh)){
+        bool filtered=path.low!=1 || path.high!=1;
         unsigned filter=0;
-        if(level || s.lowPass){
-            float open=1.f-level/15.f;
+        if(filtered || s.lowPass){
             filter=s.room->scratchFilter;
-            filterF(filter,1,s.baseGain*(.12f+.88f*open));
-            filterF(filter,2,s.baseHigh*(.04f+.96f*open));
+            filterF(filter,1,s.baseGain*path.low);
+            filterF(filter,2,s.baseHigh*std::clamp(path.high/std::max(.0001f,path.low),0.f,1.f));
         }
-        sourceI(s.id,0x20005,int(filter));s.filter=level;
+        sourceI(s.id,0x20005,int(filter));
+        s.appliedLow=path.low;s.appliedHigh=path.high;
     }
     s.checked=now;
 }
@@ -189,12 +212,12 @@ void tick(bool active,DWORD now){
     if(!r)return;
     roomSettings(*r,now);
     static unsigned cursor=0;
-    for(unsigned j=0,n=0;j<std::size(sources) && n<4;j++){
+    for(unsigned j=0,n=0;j<std::size(sources) && n<2;j++){
         auto& s=sources[cursor++%std::size(sources)];
         if(s.room!=r || (s.checked && now-s.checked<90))continue;
         if(!isSource(s.id)){s={};continue;}
         int state=0;getI(s.id,0x1010,&state);
-        update(s,state==0x1012,now);s.checked=now;++n;
+        update(s,state==0x1012,now);++n;
     }
 }
 }

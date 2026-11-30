@@ -21,7 +21,7 @@ std::atomic<bool> attached[64]{},waterAttached[64]{};
 HANDLE activation=INVALID_HANDLE_VALUE;
 immersion::DirectApi api;
 std::atomic<bool> ready{},streamActive{},streamWet{};
-std::atomic<float> parkedLow{1},parkedHigh{1};
+std::atomic<float> parkedLow{1},parkedHigh{1},parkedPan{0},parkedBlend{0};
 constexpr int streamSlot=64,waterOnlyBase=65;
 bool isAmbientStream(){
     // CAEAudioHardware's active streaming track ID in the validated 1.0 US layout.
@@ -109,8 +109,8 @@ public:
             else radio->process(reinterpret_cast<short*>(data),n,wet,ambient,flags==DMO_INPLACE_ZERO);
             const float lo=ambient?1.f:parkedLow.load(), hi=ambient?1.f:parkedHigh.load();
             if(input.wFormatTag==WAVE_FORMAT_IEEE_FLOAT)
-                parkedWall.process(reinterpret_cast<float*>(data),n,2,rate,lo,hi);
-            else parkedWall.process(reinterpret_cast<short*>(data),n,2,rate,lo,hi);
+                parkedWall.process(reinterpret_cast<float*>(data),n,2,rate,lo,hi,ambient?0.f:parkedPan.load(),ambient?0.f:parkedBlend.load());
+            else parkedWall.process(reinterpret_cast<short*>(data),n,2,rate,lo,hi,ambient?0.f:parkedPan.load(),ambient?0.f:parkedBlend.load());
             streamWet=!ambient && wet>.005f;
             return S_OK;
         }

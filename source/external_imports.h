@@ -10,7 +10,7 @@ struct Entry {FARPROC original,wrapper;};
 template<class T> Entry entry(T target,T wrapped){
     Entry e{};memcpy(&e.original,&target,sizeof(target));memcpy(&e.wrapper,&wrapped,sizeof(wrapped));return e;
 }
-Entry hooks[8]{};
+Entry hooks[9]{};
 HMODULE al{},bass{};
 unsigned installed{};
 bool pin(HMODULE mod){
@@ -23,6 +23,7 @@ void discover(){
         using namespace bass3d;
         if(pin(mod)){
             bass=mod;
+            bind(apply3D,mod,"BASS_Apply3D");
             bind(setDspEx,mod,"BASS_ChannelSetDSPEx");
             if(bind(position,mod,"BASS_ChannelSet3DPosition") && bind(getInfo,mod,"BASS_ChannelGetInfo") &&
                bind(getAttribute,mod,"BASS_ChannelGetAttribute") && bind(getConfig,mod,"BASS_GetConfig") &&
@@ -35,7 +36,7 @@ void discover(){
         using namespace al3d;
         if(pin(mod)){
             al=mod;
-            bool ok=bind(context,mod,"alcGetCurrentContext") && bind(device,mod,"alcGetContextsDevice") &&
+            bool ok=bind(set3F,mod,"alSource3f") && bind(context,mod,"alcGetCurrentContext") && bind(device,mod,"alcGetContextsDevice") &&
                 bind(extension,mod,"alcIsExtensionPresent") && bind(deviceInt,mod,"alcGetIntegerv") &&
                 bind(isFilter,mod,"alIsFilter") && bind(getFilterI,mod,"alGetFilteri") && bind(getFilterF,mod,"alGetFilterf") &&
                 bind(isSource,mod,"alIsSource") && bind(getBufferI,mod,"alGetBufferi") &&
@@ -50,6 +51,8 @@ void discover(){
             if(ok){
                 hooks[1]=entry(gen,generated);hooks[2]=entry(al3d::remove,deleted);hooks[3]=entry(al3d::play,played);
                 hooks[4]=entry(sourceI,assigned);hooks[5]=entry(source3I,sendAssigned);hooks[6]=entry(destroy,destroyed);
+                hooks[7]=entry(set3F,positioned);
+                if(bind(setFV,mod,"alSourcefv"))hooks[8]=entry(setFV,positionedVector);
             }else context=nullptr;
         }
     }
