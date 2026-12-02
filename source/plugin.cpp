@@ -132,7 +132,8 @@ std::atomic<int> wallEq[64]{};
 std::wstring iniPath;
 int reloadKey=VK_F8;
 std::atomic<float> reflectedHigh{1.f};
-void (__cdecl *priorFrame)();
+using AudioService=void (__thiscall*)(void*);
+AudioService nextAudioService{};
 
 using Trace=bool (__cdecl*)(const Vec&,const Vec&,Hit&,void*&,
                            bool,bool,bool,bool,bool,bool,bool,bool);
@@ -1830,7 +1831,7 @@ void loadSettings(){
     if(logging && !wasLogging){
         logPath=iniPath.substr(0,iniPath.size()-4)+L".log";
         if(FILE* file=_wfopen(logPath.c_str(),L"w")){
-            std::fputs("Rebound.SA 0.71\nStatus every 5 seconds. Counters are cumulative for this game session.\n",file);
+            std::fputs("Rebound.SA 0.72\nStatus every 5 seconds. Counters are cumulative for this game session.\n",file);
             std::fclose(file);
         }
     }
@@ -1960,10 +1961,9 @@ void __fastcall restartSoundEffects(uintptr_t engine,void*){
     }
     warmBanks=true;
 }
-void frame() {
+void updateAcoustics() {
     gameThread=GetCurrentThreadId();
     externalAudio::scan(GetTickCount());
-    priorFrame();
     static bool reloadHeld=false;
     DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
     bool pressed=pid==GetCurrentProcessId() && (GetAsyncKeyState(reloadKey)&0x8000);
@@ -2049,6 +2049,10 @@ void frame() {
     parkedRadio(acoustic,now);bass3d::tick(acoustic,now);al3d::tick(acoustic,now);
     writeStatus();
 }
+void __fastcall serviceAudio(void* engine,void*) {
+    updateAcoustics();
+    nextAudioService(engine);
+}
 bool matches(uintptr_t addr,const char* sig,size_t size) {
     MEMORY_BASIC_INFORMATION m{};
     auto p=reinterpret_cast<void*>(addr);
@@ -2065,11 +2069,18 @@ HRESULT WINAPI createGameDevice(LPCGUID device,IDirectSound** out,IUnknown* oute
     return h;
 }
 void install(HMODULE mod) {
-    constexpr uintptr_t audio=0x4f10af, tick=0x53e981;
+    constexpr uintptr_t audio=0x4f10af, tick=0x53e98b;
     if (uintptr_t(GetModuleHandleW(nullptr))!=0x400000 ||
         !matches(audio,"\x6a\x00\x6a\x00\x50\xff\x51\x30",8) || !matches(tick,"\xe8",1) ||
-        !matches(0x56E010,"\x8b\x44\x24\x08\x33\xd2",6) ||
-        !matches(tick+5,"\xb9\x90\xbc\xb6\x00",5) || !matches(0x56ba00,"\x83\xec\x60\x66\x81\x3d\x78\xcd\xb7\x00",10)) return;
+        !matches(tick+5,"\x8b\x15\x38\x70\xc1\x00\x52",7)) return;
+    // The audio service can already have a compatible wrapper. Validate the
+    // resolved call target, independent of hooks on the preceding game tick.
+    const auto serviceTarget=tick+5+read<int32_t>(tick+1);
+    MEMORY_BASIC_INFORMATION target{};
+    if(!VirtualQuery(reinterpret_cast<const void*>(serviceTarget),&target,sizeof(target)) ||
+       target.State!=MEM_COMMIT || (target.Protect&PAGE_GUARD) ||
+       !(target.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY)))
+        return;
     for (uintptr_t site:volumeCalls) {
         if (!matches(site,"\xe8",1) || site+5+read<int32_t>(site+1)!=0x4D8870) return;
     }
@@ -2084,7 +2095,7 @@ void install(HMODULE mod) {
     if(!option(L"General",L"Enabled",1,1,L"Reverb"))return;
     loadSettings();
 
-    priorFrame=reinterpret_cast<decltype(priorFrame)>(tick+5+read<int32_t>(tick+1));
+    nextAudioService=reinterpret_cast<AudioService>(serviceTarget);
     auto a=reinterpret_cast<BYTE*>(audio),t=reinterpret_cast<BYTE*>(tick);
     DWORD oldA,oldT,tmp,oldV;
     auto volumePage=reinterpret_cast<void*>(volumeCalls[0]);
@@ -2196,7 +2207,7 @@ void install(HMODULE mod) {
             BYTE patch[]={0x56,0x50,0xe8,0,0,0,0,0x90};
             uint32_t disp=uintptr_t(play)-(audio+7);
             memcpy(patch+3,&disp,4);memcpy(a,patch,8);
-            disp=uintptr_t(frame)-(tick+5);memcpy(t+1,&disp,4);
+            disp=uintptr_t(serviceAudio)-(tick+5);memcpy(t+1,&disp,4);
             for (uintptr_t site:volumeCalls) {
                 disp=uintptr_t(sourceVolume)-(site+5);
                 memcpy(reinterpret_cast<void*>(site+1),&disp,4);
