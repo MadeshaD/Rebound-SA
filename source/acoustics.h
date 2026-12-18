@@ -1,4 +1,5 @@
 #pragma once
+#include "room.h"
 #include <algorithm>
 #include <cmath>
 
@@ -36,24 +37,23 @@ float obstruction(Vec a,Vec b,Trace trace) {
     return around(0,1.4f)?.35f:1.f;
 }
 
-// High pass, broad -5 dB bell at 550 Hz, and adjustable air-loss low pass.
-// Bell coefficients use 32 kHz, Q=0.75, transposed direct form II.
+// High pass and broad -5 dB bell at 550 Hz.
+// Bell coefficients use Q=0.75, transposed direct form II.
 struct ReflectionTone {
-    float bass{},s1{},s2{},treble{};
-    float tick(float x,float lp) {
-        bass+=.02137f*(x-bass);
+    float bass{},s1{},s2{};
+    float tick(float x) {
+        bass+=.01430f*(x-bass);
         x-=bass;
-        constexpr float w=6.2831853f*550/32000;
+        constexpr float w=6.2831853f*550/Room::rate;
         static const float a=std::pow(10.f,-5.f/40.f), alpha=std::sin(w)/1.5f,
             scale=1/(1+alpha/a),b0=(1+alpha*a)*scale,b1=-2*std::cos(w)*scale,
             b2=(1-alpha*a)*scale,a2=(1-alpha/a)*scale;
         float y=b0*x+s1;
         s1=b1*(x-y)+s2;s2=b2*x-a2*y;
-        treble+=lp*(y-treble);
-        if (std::abs(treble)<1e-20f) treble=0;
         if (std::abs(s1)<1e-20f) s1=0;
         if (std::abs(s2)<1e-20f) s2=0;
         if (std::abs(bass)<1e-20f) bass=0;
-        return treble;
+        if(!std::isfinite(y)){*this={};return 0.f;}
+        return y;
     }
 };

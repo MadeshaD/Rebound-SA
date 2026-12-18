@@ -27,6 +27,9 @@ public:
     bool pop(double step,Stems& out){
         unsigned r=tail.load(std::memory_order_relaxed),w=head.load(std::memory_order_acquire);
         const unsigned advance=unsigned(fraction+step);
+        if(step==1. && fraction==0 && w!=r){
+            out=fifo[r&mask];tail.store(r+1,std::memory_order_release);return true;
+        }
         if(w-r<std::max(advance,2u)){out={};return false;}
         const auto& a=fifo[r&mask];const auto& b=fifo[(r+1)&mask];
         for(int c=0;c<2;c++){

@@ -10,7 +10,7 @@ struct Entry {FARPROC original,wrapper;};
 template<class T> Entry entry(T target,T wrapped){
     Entry e{};memcpy(&e.original,&target,sizeof(target));memcpy(&e.wrapper,&wrapped,sizeof(wrapped));return e;
 }
-Entry hooks[9]{};
+Entry hooks[15]{};
 HMODULE al{},bass{};
 unsigned installed{};
 bool pin(HMODULE mod){
@@ -24,7 +24,8 @@ void discover(){
         if(pin(mod)){
             bass=mod;
             bind(apply3D,mod,"BASS_Apply3D");
-            bind(setDspEx,mod,"BASS_ChannelSetDSPEx");
+            bind(factors,mod,"BASS_Get3DFactors");bind(available,mod,"BASS_ChannelGetData");
+            bind(setDspEx,mod,"BASS_ChannelSetDSPEx");bind(removeSync,mod,"BASS_ChannelRemoveSync");
             if(bind(position,mod,"BASS_ChannelSet3DPosition") && bind(getInfo,mod,"BASS_ChannelGetInfo") &&
                bind(getAttribute,mod,"BASS_ChannelGetAttribute") && bind(getConfig,mod,"BASS_GetConfig") &&
                bind(attributes3d,mod,"BASS_ChannelGet3DAttributes") && bind(setDsp,mod,"BASS_ChannelSetDSP") && bind(setSync,mod,"BASS_ChannelSetSync") &&
@@ -37,23 +38,29 @@ void discover(){
         if(pin(mod)){
             al=mod;
             bool ok=bind(set3F,mod,"alSource3f") && bind(context,mod,"alcGetCurrentContext") && bind(device,mod,"alcGetContextsDevice") &&
-                bind(extension,mod,"alcIsExtensionPresent") && bind(deviceInt,mod,"alcGetIntegerv") &&
-                bind(isFilter,mod,"alIsFilter") && bind(getFilterI,mod,"alGetFilteri") && bind(getFilterF,mod,"alGetFilterf") &&
+                bind(extension,mod,"alcIsExtensionPresent") &&
                 bind(isSource,mod,"alIsSource") && bind(getBufferI,mod,"alGetBufferi") &&
                 bind(gen,mod,"alGenSources") && bind(al3d::remove,mod,"alDeleteSources") &&
-                bind(al3d::play,mod,"alSourcePlay") && bind(sourceI,mod,"alSourcei") && bind(source3I,mod,"alSource3i") &&
+                bind(al3d::play,mod,"alSourcePlay") && bind(sourceI,mod,"alSourcei") && bind(getF,mod,"alGetSourcef") &&
                 bind(getI,mod,"alGetSourcei") && bind(get3F,mod,"alGetSource3f") &&
-                bind(genSlots,mod,"alGenAuxiliaryEffectSlots") && bind(genEffects,mod,"alGenEffects") &&
-                bind(slotI,mod,"alAuxiliaryEffectSloti") && bind(slotF,mod,"alAuxiliaryEffectSlotf") &&
-                bind(effectI,mod,"alEffecti") && bind(effectF,mod,"alEffectf") &&
-                bind(genFilters,mod,"alGenFilters") && bind(filterI,mod,"alFilteri") &&
-                bind(filterF,mod,"alFilterf") && bind(destroy,mod,"alcDestroyContext");
-            if(ok){
-                hooks[1]=entry(gen,generated);hooks[2]=entry(al3d::remove,deleted);hooks[3]=entry(al3d::play,played);
-                hooks[4]=entry(sourceI,assigned);hooks[5]=entry(source3I,sendAssigned);hooks[6]=entry(destroy,destroyed);
-                hooks[7]=entry(set3F,positioned);
-                if(bind(setFV,mod,"alSourcefv"))hooks[8]=entry(setFV,positionedVector);
-            }else context=nullptr;
+                bind(bufferData,mod,"alBufferData") && bind(deleteBuffers,mod,"alDeleteBuffers") &&
+                bind(getListenerF,mod,"alGetListenerf") && bind(getInteger,mod,"alGetInteger") &&
+                bind(destroy,mod,"alcDestroyContext");
+            if(!ok){context=nullptr;return;}
+            if(!(bind(isFilter,mod,"alIsFilter") && bind(getFilterI,mod,"alGetFilteri") && bind(getFilterF,mod,"alGetFilterf") &&
+                 bind(filterI,mod,"alFilteri") && bind(filterF,mod,"alFilterf") &&
+                 bind(genFilters,mod,"alGenFilters")))genFilters=nullptr;
+            hooks[1]=entry(gen,generated);hooks[2]=entry(al3d::remove,deleted);hooks[3]=entry(al3d::play,played);
+            hooks[4]=entry(sourceI,assigned);hooks[5]=entry(bufferData,uploaded);hooks[6]=entry(destroy,destroyed);
+            hooks[7]=entry(set3F,positioned);
+            if(bind(setFV,mod,"alSourcefv"))hooks[8]=entry(setFV,positionedVector);
+            hooks[9]=entry(deleteBuffers,deletedBuffers);
+            if(bind(queueBuffers,mod,"alSourceQueueBuffers") && bind(unqueueBuffers,mod,"alSourceUnqueueBuffers")){
+                hooks[10]=entry(queueBuffers,queued);hooks[11]=entry(unqueueBuffers,unqueued);
+            }
+            if(bind(al3d::stop,mod,"alSourceStop"))hooks[12]=entry(al3d::stop,stopped);
+            if(bind(pauseSource,mod,"alSourcePause"))hooks[13]=entry(pauseSource,paused);
+            if(bind(rewindSource,mod,"alSourceRewind"))hooks[14]=entry(rewindSource,rewound);
         }
     }
 }

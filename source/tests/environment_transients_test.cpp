@@ -8,11 +8,11 @@ int main(){
     ReturnDiffusion left{},right{};
     double energy=0,lateEnergy=0;
     float highest=0;
-    for(unsigned n=0;n<32000;++n){
+    for(unsigned n=0;n<Room::rate;++n){
         float in=n==0?1.f:0.f;
         float l=left.echo(in),r=right.echo(-.25f*in);
         assert(std::abs(r+.25f*l)<1.e-7f);
-        energy+=l*l;if(n>=32*40)lateEnergy+=l*l;
+        energy+=l*l;if(n>=Room::rate*40/1000)lateEnergy+=l*l;
         highest=std::max(highest,std::abs(l));
     }
     assert(std::abs(energy-1.)<.00001 && lateEnergy<.001);

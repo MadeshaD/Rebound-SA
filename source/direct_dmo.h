@@ -8,11 +8,11 @@ constexpr GUID controlId={0xb4e10697,0xa0df,0x48e6,{0xb7,0x43,0x20,0xa9,0x88,0x9
 constexpr int block=64;
 struct Controls {
     std::atomic<float> metres{},visibility{1.f};
-    std::atomic<float> transmission[3]{{1.f},{1.f},{1.f}},air[3]{{1.f},{1.f},{1.f}};
+    std::atomic<float> transmission[3]{{1.f},{1.f},{1.f}};
     std::atomic<unsigned> generation{};
     void neutral(){
         metres=0.f;visibility=1.f;
-        for(int k=0;k<3;k++){transmission[k]=1.f;air[k]=1.f;}
+        for(int k=0;k<3;k++)transmission[k]=1.f;
         ++generation;
     }
 };
@@ -32,10 +32,11 @@ struct Control: IUnknown {virtual HRESULT STDMETHODCALLTYPE Attach(int slot,DWOR
 class Effect final: public IMediaObject, public IMediaObjectInPlace, public Control {
     std::atomic<ULONG> refs{1};
     IPLDirectEffect effect{};
+    Controls* external{};
     int slot=-1,pos=0;
     DWORD rate=0;
     WAVEFORMATEX input{},output{};
-    float samples[block]{},result[block]{},wall[3]{1,1,1},airGain[3]{1,1,1};
+    float samples[block]{},result[block]{},wall[3]{1,1,1};
     float visibility=1.f;
     immersion::Transmission water;
     std::unique_ptr<immersion::Stream> radio;
@@ -70,6 +71,17 @@ class Effect final: public IMediaObject, public IMediaObjectInPlace, public Cont
     }
 public:
     ~Effect(){if(effect)api.release(&effect);}
+    bool attachExternal(Controls& control,DWORD hz,bool fp){
+        if(!ready.load())return false;
+        IPLAudioSettings settings{int(hz),block};
+        IPLDirectEffectSettings es{1};
+        if(api.create(api.context,&settings,&es,&effect)!=IPL_STATUS_SUCCESS)return false;
+        input.wFormatTag=fp?WAVE_FORMAT_IEEE_FLOAT:WAVE_FORMAT_PCM;
+        input.nBlockAlign=fp?4:2;
+        rate=hz;external=&control;
+        atmosphere.configure(float(rate));
+        return true;
+    }
     HRESULT STDMETHODCALLTYPE Attach(int channel,DWORD sourceRate) override{
         if(channel<0 || channel>=waterOnlyBase+64 || !ready.load())return E_INVALIDARG;
         if(input.nChannels && input.nChannels!=(channel==streamSlot?2:1))return DMO_E_TYPE_NOT_ACCEPTED;
@@ -114,26 +126,27 @@ public:
             streamWet=!ambient && wet>.005f;
             return S_OK;
         }
-        const unsigned nextGeneration=controls[slot].generation.load();
+        const auto& control=external?*external:controls[slot];
+        const unsigned nextGeneration=control.generation.load();
         if(nextGeneration!=generation){
             Flush();
             generation=nextGeneration;
         }
         if(!counted && !waterOnly){
-            const auto& control=controls[slot];
             visibility=sdkGain(control.visibility.load());
             for(int k=0;k<3;k++){
                 wall[k]=sdkGain(control.transmission[k].load());
-                airGain[k]=sdkGain(control.air[k].load());
             }
             distance=control.metres.load();atmosphere.update(distance);
             counted=true;
         }
+        const float distanceAlpha=-std::expm1(-float(block)/(.07f*rate));
         bool fp=input.wFormatTag==WAVE_FORMAT_IEEE_FLOAT;
-        const auto medium=immersion::channel(slot);
+        const auto medium=external?immersion::Settings{}:immersion::channel(slot);
         for(ULONG i=0;i<size/input.nBlockAlign;i++){
             samples[pos]=flags==DMO_INPLACE_ZERO?0.f:
                 (fp?reinterpret_cast<float*>(data)[i]:reinterpret_cast<short*>(data)[i]/32768.f);
+            if(fp && !std::isfinite(samples[pos]))samples[pos]=0.f;
             float y=std::isfinite(result[pos])?result[pos]:0.f;
             if(fp)reinterpret_cast<float*>(data)[i]=y;
             else reinterpret_cast<short*>(data)[i]=short(std::clamp(y*32768.f,-32768.f,32767.f));
@@ -146,20 +159,20 @@ public:
                 float alpha=std::min(1.f,block/((target<current?.19f:.065f)*rate));
                 return current+alpha*(target-current);
             };
-            const auto& control=controls[slot];
             visibility=follow(visibility,control.visibility.load());
             for(int k=0;k<3;k++){
                 wall[k]=follow(wall[k],control.transmission[k].load());
-                airGain[k]=follow(airGain[k],control.air[k].load());
             }
-            distance+=-std::expm1(-float(block)/(.07f*rate))*(control.metres.load()-distance);
+            float targetDistance=control.metres.load();
+            if(targetDistance<=0)distance=0;
+            else distance+=distanceAlpha*(targetDistance-distance);
             atmosphere.update(distance);
-            auto p=sdkDirectParams(visibility,wall,airGain,rate);
+            auto p=sdkDirectParams(visibility,wall,rate);
             float* a=samples,*b=result;
             IPLAudioBuffer src{1,block,&a},dst{1,block,&b};
             api.apply(effect,&p,&src,&dst);
-            for(auto& value:result)value=atmosphere.process(value);
-            water.process(result,medium);
+            if(distance>0)for(auto& value:result)value=atmosphere.process(value);
+            if(!external)water.process(result,medium);
             pos=0;
         }
         return S_OK;

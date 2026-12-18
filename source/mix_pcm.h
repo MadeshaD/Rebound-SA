@@ -16,7 +16,7 @@ inline float read(const unsigned char*p,Format f){
  return float(double(n)/double(uint64_t(1)<<(f.bits-1)));
 }
 inline void write(unsigned char*p,Format f,float x){
- x=std::clamp(x,-1.f,1.f);
+ x=std::isfinite(x)?std::clamp(x,-1.f,1.f):0.f;
  if(f.floating){memcpy(p,&x,4);return;}
  int64_t scale=int64_t(1)<<(f.bits-1);
  int64_t n=std::clamp(int64_t(std::llround(double(x)*scale)),-scale,scale-1);

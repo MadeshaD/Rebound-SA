@@ -1,7 +1,5 @@
-// Geometry is published by the game thread. The mixer copies it once per block.
 struct SceneView {
-    EarlyPaths paths[64]{};
-    Vec directions[64]{};
+    Response response[64]{};
     IPLCoordinateSpace3 camera{{1,0,0},{0,1,0},{0,0,-1},{}};
 };
 SceneView sceneView;
@@ -15,7 +13,7 @@ Vec unit(Vec v){
     return n>.001f && std::isfinite(n)?Vec{v.x/n,v.y/n,v.z/n}:Vec{};
 }
 struct SoundField {
-    float basis[4][4]{},previous[64][4]{};
+    float basis[4][4]{},previous[totalVoices][4]{};
     decltype(&iplAmbisonicsDecodeEffectReset) resetDecoder{};
     IPLAmbisonicsDecodeEffect dec{};
     IPLHRTF hrtf{};
@@ -36,10 +34,14 @@ struct SoundField {
            !sdk.bind(resetDecoder,"_iplAmbisonicsDecodeEffectReset@4") || !sdk.bind(freeEnc,"_iplAmbisonicsEncodeEffectRelease@4") || !sdk.bind(freeDec,"_iplAmbisonicsDecodeEffectRelease@4"))return false;
         IPLAudioSettings audio{Room::rate,frames};
         IPLHRTFSettings hs{};hs.volume=1.f;
-        newHrtf(sdk.context,&audio,&hs,&hrtf);
+        if(newHrtf(sdk.context,&audio,&hs,&hrtf)!=IPL_STATUS_SUCCESS)hrtf=nullptr;
         IPLAmbisonicsDecodeEffectSettings ds{};ds.speakerLayout.type=IPL_SPEAKERLAYOUTTYPE_STEREO;
         ds.hrtf=hrtf;ds.maxOrder=1;
-        if(newDec(sdk.context,&audio,&ds,&dec)!=IPL_STATUS_SUCCESS)return false;
+        if(newDec(sdk.context,&audio,&ds,&dec)!=IPL_STATUS_SUCCESS){
+            if(!hrtf)return false;
+            freeHrtf(&hrtf);ds.hrtf=nullptr;
+            if(newDec(sdk.context,&audio,&ds,&dec)!=IPL_STATUS_SUCCESS)return false;
+        }
         IPLAmbisonicsEncodeEffectSettings es{1};
         // First-order harmonics are linear in the unit direction. Measure the SDK's
         // normalization and axis convention once, outside the real-time mixer.
@@ -83,7 +85,7 @@ struct SoundField {
         IPLAmbisonicsDecodeEffectParams params{1,hrtf,view.camera,headphones && hrtf?IPL_TRUE:IPL_FALSE};
         decode(dec,&params,&in,&out);
         for(int i=0;i<frames;i++){
-            blend+=std::clamp(target-blend,-.001f,.001f);
+            blend+=std::clamp(target-blend,-.000667f,.000667f);
             stereo[2*i]+=blend*(l[i]-stereo[2*i]);
             stereo[2*i+1]+=blend*(r[i]-stereo[2*i+1]);
         }

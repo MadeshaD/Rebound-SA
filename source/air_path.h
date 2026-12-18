@@ -21,7 +21,11 @@ public:
     void clear(){for(auto& s:sections)s.x=s.y=0;}
     void update(float distance){
         distance=std::isfinite(distance)?std::clamp(distance,0.f,2000.f):0.f;
-        if(std::abs(distance-metres)<.05f)return;
+        if(distance==0){
+            if(metres!=0)clear();
+            metres=0;return;
+        }
+        if(metres>0 && std::abs(distance-metres)<.05f)return;
         metres=distance;
         base=std::exp(-.11512925f*distance*airDbPerMetre[0]);
         for(int k=0;k<3;k++){
@@ -32,6 +36,7 @@ public:
         }
     }
     float process(float x){
+        if(metres<=0)return x;
         x*=base;
         for(auto& s:sections)if(s.active){
             float y=s.a*x+s.b*s.x+s.c*s.y;s.x=x;s.y=y;x=y;

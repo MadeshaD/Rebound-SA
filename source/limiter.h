@@ -9,7 +9,7 @@ template<int Frames> struct WetLimiter {
     using Block=std::array<float,Frames*2>;
     Block pending{};
     float previousLimit=1, gain=1;
-    bool process(const Block& next,short* out) {
+    bool process(const Block& next,float* out) {
         float peak=0.25f;
         for(float value:next)if(std::isfinite(value))peak=std::max(peak,std::abs(value));
         float nextLimit=0.25f/peak;
@@ -20,7 +20,7 @@ template<int Frames> struct WetLimiter {
             gain=start+(goal-start)*float(i+1)/Frames;
             for(int ch=0;ch<2;ch++){
                 auto k=2*i+ch;
-                out[k]=short(std::clamp(pending[k]*gain,-1.f,1.f)*32767.f);
+                out[k]=std::clamp(pending[k]*gain,-1.f,1.f);
                 pending[k]=std::isfinite(next[k])?next[k]:0.f;
             }
         }

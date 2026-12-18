@@ -14,16 +14,16 @@ struct SpeechPlayback {
     void prepare(){
         prepared=true;
         if(!useSpatial){
-            if(directfx::ready)available=water.open(directfx::api,32000,1);
+            if(directfx::ready)available=water.open(directfx::api,Room::rate,1);
             return;
         }
         direct.reset(new(std::nothrow)directfx::Effect);
         if(!direct){available=false;return;}
-        WAVEFORMATEX f{WAVE_FORMAT_IEEE_FLOAT,1,32000,128000,4,32,0};
+        WAVEFORMATEX f{WAVE_FORMAT_IEEE_FLOAT,1,Room::rate,Room::rate*4,4,32,0};
         DMO_MEDIA_TYPE t{};t.majortype=MEDIATYPE_Audio;t.subtype=MEDIASUBTYPE_IEEE_FLOAT;t.formattype=FORMAT_WaveFormatEx;
         t.cbFormat=sizeof(f);t.pbFormat=reinterpret_cast<BYTE*>(&f);t.bFixedSizeSamples=TRUE;t.lSampleSize=4;
         available=SUCCEEDED(direct->SetInputType(0,&t,0)) && SUCCEEDED(direct->SetOutputType(0,&t,0)) &&
-                  SUCCEEDED(direct->Attach(slot,32000));
+                  SUCCEEDED(direct->Attach(slot,Room::rate));
     }
     ~SpeechPlayback(){if(diverted)route->Divert(FALSE);route->Release();}
     void setRoute(bool requested){
@@ -38,7 +38,7 @@ struct SpeechPlayback {
     }
     void mix(IDirectSoundBuffer* buffer,const short* pcm,DWORD count,DWORD prefix,DWORD bufferFrames,
              DWORD originalRate,bool loop,bool intro,unsigned queued,float gamePan,float* stereo){
-        constexpr unsigned n=256;
+        constexpr unsigned n=Room::frames;
         DWORD status{},bytePos{},rate{};
         LONG level{},nativePan{};
         if(!pcm || count<=prefix || !bufferFrames || FAILED(buffer->GetStatus(&status)) ||
@@ -51,7 +51,7 @@ struct SpeechPlayback {
         float targetPan=std::clamp(gamePan,-1.f,1.f);
         if(SUCCEEDED(buffer->GetPan(&nativePan)) && nativePan)
             targetPan=std::copysign(1.f-std::pow(10.f,-std::abs(nativePan)/2000.f),float(nativePan));
-        double step=double(rate)/32000;
+        double step=double(rate)/Room::rate;
         const DWORD length=count-prefix;
         double actual=(bytePos/2)%bufferFrames;
         if(loop){
@@ -83,7 +83,7 @@ struct SpeechPlayback {
         }
         const float desired=level<=DSBVOLUME_MIN?0.f:std::pow(10.f,level/2000.f);
         for(unsigned i=0;i<n;i++){
-            gain+=(desired-gain)*.012f;pan+=(targetPan-pan)*.005f;
+            gain+=(desired-gain)*.008016f;pan+=(targetPan-pan)*.003336f;
             float x=mono[i]*gain;
             stereo[2*i]+=x*std::sqrt(1.f-std::max(pan,0.f));
             stereo[2*i+1]+=x*std::sqrt(1.f+std::min(pan,0.f));

@@ -4,6 +4,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <xmmintrin.h>
+#include "mix_health.h"
 #include <mmsystem.h>
 #include <tlhelp32.h>
 #include <type_traits>
@@ -67,6 +69,7 @@ void publish(injury::State s){
 #include "radio_buffer.h"
 #include "static_water.h"
 #include "endpoint.h"
+#include "shared_output.h"
 #include "speech_playback.h"
 
 extern "C" __declspec(dllexport) HRESULT WINAPI DllGetClassObject(REFCLSID cls,REFIID id,void** out){
@@ -75,13 +78,13 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllGetClassObject(REFCLSID cls,R
 }
 
 namespace {
-std::atomic<bool> logging{false};
+std::atomic<bool> logging{false},airAbsorption{true};
 std::atomic<bool> sdkReverbReady{},fieldReady{},hrtfReady{};
-std::atomic<unsigned> queueUnderruns{},limitedBlocks{},outputError{};
+std::atomic<unsigned> queueUnderruns{},limitedBlocks{},outputError{},outputMode{};
 std::wstring logPath;
 bool stadiumActive{};
 int currentArea{};
-std::atomic<int> sourceRoom[64]{},farReturn[64]{};
+
 struct Hit {Vec point; float pad; Vec normal; char padding[8]; unsigned char material; char end[7];};
 static_assert(sizeof(Hit)==44 && sizeof(void*)==4);
 template<typename T> T read(uintptr_t addr) {
@@ -89,28 +92,21 @@ template<typename T> T read(uintptr_t addr) {
 }
 #include "spatial.h"
 #include "propagation.h"
-constexpr int frames=256;
-#include "early_geometry.h"
+constexpr int frames=Room::frames;
+constexpr unsigned bassVoices=24, alVoices=32;
+constexpr unsigned totalVoices=64+bassVoices+alVoices;
+#include "response.h"
 #include "field.h"
-struct Voice {
-    EarlyPaths lastPaths{};
-    NearWallDelay nearWall[2]{};
-    int wallStretch{};
+struct Voice : ReturnVoice {
     IDirectSoundBuffer* buffer{};
     DWORD samples{},bankRate{};
     AirEq airEq;
-    float airLow{},envelope{};
     int lastEq=0;
     DWORD nextEq{};
     double cursor{};
     unsigned offPhase{};
-    float fieldLevel{},ambientGain{},lastAmbient{};
-    bool looping{}, synced{};
-    std::array<float,4> lastBus{};
-    float gain{};
+    bool synced{};
     int channel=-1;
-    float pan{},roomPan{},shade{},roomGain{};
-    float bounceCoverage{};
     std::unique_ptr<short[]> pcm;
     DWORD pcmSamples{}, prefix{}, lastPosition{};
     std::unique_ptr<SpeechPlayback> player;
@@ -148,7 +144,7 @@ thread_local const EmitterGeometry* tracingEmitter{};
 thread_local bool tracingDirect{};
 struct TraceScope {
     explicit TraceScope(const EmitterGeometry& source){tracingEmitter=&source;tracingDirect=true;}
-    ~TraceScope(){tracingEmitter=nullptr;}
+    ~TraceScope(){tracingEmitter=nullptr;tracingDirect=false;}
 };
 bool castRay(Vec a,Vec b,Hit& hit,void*& entity){
     auto cast=reinterpret_cast<Trace>(0x56BA00);
@@ -214,11 +210,7 @@ bool inStadium(int area,DWORD now){
 Vec listener{};
 std::atomic<int> decayMs{450};
 float roofWeight=0,listenerSurface=0,listenerCeiling=0;
-std::atomic<float> outdoorAudible[64]{};
-std::atomic<float> surfaceWeight[64]{},wallPanOffset[64]{},tunnelConnection[64]{};
 std::atomic<int> tunnelBoostDb{12};
-std::atomic<float> entranceAccess[64]{};
-std::atomic<int> emitterRoofPercent[64]{};
 bool interiors=false;
 float probeRadius=120.f,sourceRadius=400.f;
 std::atomic<float> largeRoomAmount{0},corridorAmount{0},enclosedAmount{0};
@@ -352,10 +344,12 @@ void scanNeighbour(unsigned index,Vec dir,float reach){
     n={point,corridor+.47f*alley,.55f+3.8f*corridor+1.0f*alley,
        (1.f-covered)*(1.f-walls),covered,true};
 }
+bool reflectionsOn(){return wet.load()>0 && (wallEcho.load() || lateReverb.load());}
 int measure() {
     reinterpret_cast<void (__cdecl*)(Vec*,int)>(0x56E010)(&listener,-1);
     listener.z+=0.65f;
     if (!std::isfinite(listener.x+listener.y+listener.z)) return -1;
+    if(!reflectionsOn())return 0;
     float height=distance(listener,{0,0,1},probeRadius);
 
     constexpr Vec axes[]={{1,0,0},{.92388f,.38268f,0},{.70711f,.70711f,0},
@@ -500,7 +494,7 @@ int measure() {
     space.decay+=.85f*streetBody;
     corridorAmount=space.corridor;
     enclosedAmount=space.enclosure;
-    if(live::started){
+    if(airAbsorption && live::started){
         IPLAirAbsorptionModel model{};float bands[IPL_NUM_BANDS]{};
         live::AirAbsorptionCalculate(live::context,{0,0,0},{nearest+opposite,0,0},&model,bands);
         reflectedHigh=std::clamp(bands[2],0.f,1.f);
@@ -534,13 +528,14 @@ int worldChannel(IDirectSoundBuffer** output){
     return -1;
 }
 
+std::atomic<bool> eqAttached[64]{};
 HRESULT createNativeBuffer(IDirectSound* ds,const DSBUFFERDESC* original,IDirectSoundBuffer** out,IUnknown* outer){
     int slot=worldChannel(out);
     int physical=-1;
     for(int j=0;j<std::min(64,int(read<unsigned short>(hardware+0x8e)));j++){
         if(read<uintptr_t>(hardware+0xe64+4*j)+8==uintptr_t(out)){
             physical=j;
-            directfx::attached[j]=false;directfx::waterAttached[j]=false;
+            eqAttached[j]=false;directfx::attached[j]=false;directfx::waterAttached[j]=false;
             immersion::drowning[j]=false;immersion::source[j]=0;
             if(GetCurrentThreadId()==gameThread)waterSources[j]={};
             break;
@@ -572,7 +567,7 @@ HRESULT createNativeBuffer(IDirectSound* ds,const DSBUFFERDESC* original,IDirect
         if(SUCCEEDED(hr)){
             bool sdk=directfx::install(*out,slot,fmt->nSamplesPerSec);
             if(sdk || addAirEq(*out)){
-                directfx::attached[slot]=sdk;directfx::waterAttached[slot]=sdk;
+                eqAttached[slot]=!sdk;directfx::attached[slot]=sdk;directfx::waterAttached[slot]=sdk;
                 return hr;
             }
             (*out)->Release();*out=nullptr;
@@ -658,7 +653,6 @@ bool vehicleEngineSound(uintptr_t audio,uintptr_t sound){
 }
 std::atomic<int> losses[64]{};
 Source sources[64]; // Sound manager thread only.
-std::atomic<int> sends[64]{},pans[64]{},shadows[64]{};
 constexpr uintptr_t volumeCalls[]={0x4F0813,0x4F0907,0x4F09AE};
 
 constexpr uintptr_t positionCalls[]={0x4F085A,0x4F0A9F};
@@ -703,7 +697,7 @@ void __fastcall sourceVolume(uintptr_t hw,void*,int base,int index,float db,int 
         bool personal=false;
         const bool cj=id>=0 && id<300 && isPlayerSpeech(sound);
         healthAudio::cjVoice[physical]=cj;
-        if(cj && read<uintptr_t>(sound+4)==playerPed+0x294){
+        if(cj && playerPed && read<uintptr_t>(sound+4)==playerPed+0x294){
             short context=read<short>(playerPed+0x294+0xb0);
             personal=context==357 || context==341;
         }
@@ -717,18 +711,15 @@ void __fastcall sourceVolume(uintptr_t hw,void*,int base,int index,float db,int 
             bool starting=src.id!=id || uintptr_t(__builtin_return_address(0))==volumeCalls[0]+5;
             if (starting) { src={};
                 directfx::controls[physical].neutral();
-                entranceAccess[physical]=0;
-                outdoorAudible[physical]=0;wallPanOffset[physical]=0;tunnelConnection[physical]=0;
-                emitterRoofPercent[physical]=0;
-                AcquireSRWLockExclusive(&sceneLock);sceneView.paths[physical]={};ReleaseSRWLockExclusive(&sceneLock);
-                wallEq[physical]=0;farReturn[physical]=0;src.id=id;src.checked=now-180;src.send=roofWeight>.5f?.15f:1.f; }
+                wallEq[physical]=0;src.id=id;src.checked=now-180;src.send=roofWeight>.5f?.15f:1.f; }
             src.pos=read<Vec>(sound+0x24);
             src.pos.z+=0.32f;
             const auto* panel=activePanel(read<uintptr_t>(sound+4),now);
             src.panel=panel!=nullptr;
             if(panel)src.pos=panel->nearest(listener);
-            airDistance[physical]=int(10*std::clamp(magnitude({src.pos.x-listener.x,src.pos.y-listener.y,src.pos.z-listener.z}),0.f,1000.f));
-            directfx::controls[physical].metres=.1f*airDistance[physical].load();
+            const float metres=std::min(1000.f,magnitude(difference(src.pos,listener)));
+            airDistance[physical]=int(10*metres);
+            directfx::controls[physical].metres=airAbsorption?metres:0.f;
             unsigned event=read<unsigned>(sound+0xc);
             int bank=read<short>(sound);
             src.event=event;
@@ -751,7 +742,7 @@ void __fastcall sourceVolume(uintptr_t hw,void*,int base,int index,float db,int 
                 static DWORD lastTick{};static unsigned checks{};
                 DWORD tick=read<DWORD>(0xB7CB84);
                 if(tick!=lastTick){lastTick=tick;checks=0;}
-                float distanceToListener=magnitude(difference(src.pos,listener));
+                float distanceToListener=metres;
                 if(checks<8 && distanceToListener>.1f && distanceToListener<sourceRadius){
                     ++checks;
                     TraceScope scope(src.geometry);
@@ -782,15 +773,18 @@ void __fastcall sourceVolume(uintptr_t hw,void*,int base,int index,float db,int 
             if(starting){
                 // A horn in the player's car shares the measured listener space.
                 // Seed both sends now: a tap may end before the emitter is probed.
-                float metres=magnitude(difference(src.pos,listener));
                 float nearby=std::clamp(1.f-metres/10.f,0.f,1.f);
                 float sharedRoof=nearby*roofWeight;
                 float transfer=std::pow(10.f,-src.targetLoss/40.f);
                 src.surface=tunnelWeight(listenerSurface,listenerCeiling,sharedRoof,enclosedAmount.load());
-                surfaceWeight[physical]=src.surface;
                 src.roomSend=sharedRoof*transfer;
                 src.send=((1.f-nearby)*src.send+nearby*(1.f-.45f*sharedRoof))*transfer;
-                emitterRoofPercent[physical]=int(100.f*sharedRoof);
+                Response seed{};
+                seed.roof=sharedRoof;seed.surface=src.surface;
+                seed.send=src.send;seed.local=src.roomSend;
+                AcquireSRWLockExclusive(&sceneLock);
+                sceneView.response[physical]=seed;
+                ReleaseSRWLockExclusive(&sceneLock);
             }
             ambientVoice[physical]=(bank>=7 && bank<=17) || bank==30 || bank==40;
             speech[physical]=isPedSpeech(bank,event);
@@ -811,7 +805,7 @@ void __fastcall sourceVolume(uintptr_t hw,void*,int base,int index,float db,int 
         if(!owner && id>=0 && id<300 && !(read<unsigned short>(sound+0x56)&65)){
             auto audio=read<uintptr_t>(sound+4);if(audio)owner=read<uintptr_t>(audio+4);
         }
-        
+
         if(!waterEnabled || !livePhysical(owner) || !(read<BYTE>(owner+0x41)&1)){
             immersion::source[physical]=0;water.owner=0;
         }else if(owner!=water.owner || GetTickCount()-water.sampled>=100){
@@ -819,11 +813,7 @@ void __fastcall sourceVolume(uintptr_t hw,void*,int base,int index,float db,int 
             water.sampled=GetTickCount();water.owner=owner;
         }
         spatialVoice[physical]=src.id>=0;
-        sourceRoom[physical]=int(src.roomSend*1000);
         if(src.id<0){losses[physical]=0;engineVoice[physical]=false;wallEq[physical]=0;}
-        pans[physical]=int(1000*src.pan);
-        shadows[physical]=int(1000*src.shadow);
-        sends[physical].store(int(src.send*1000));
     }
     reinterpret_cast<SetVolume>(0x4D8870)(hw,base,index,db,flags);
 }
@@ -831,6 +821,7 @@ void __fastcall sourceVolume(uintptr_t hw,void*,int base,int index,float db,int 
 // Collision queries run once the main game update has returned. Audio
 // callbacks only copy the current position and consume the cached result.
 #include "world_routing.h"
+#include "source_geometry.h"
 void updateSources(DWORD now) {
     static unsigned next=0;
     // Recent listener positions supply actual points inside passages of arbitrary orientation.
@@ -842,215 +833,22 @@ void updateSources(DWORD now) {
     if(!count || moved>=1.5f){trail[head]=listener;head=(head+1)%16;count=std::min(16u,count+1);}
     int budget=72;
     int bounceBudget=24;
-    
+
     for (unsigned n=0;n<64 && budget>=54;n++) {
         Source& src=sources[next];
         unsigned slot=next;
         next=(next+1)%64;
         if (src.id<0 || now-src.seen>200 || now-src.checked<150) continue;
-        float elapsed=.001f*std::min<DWORD>(now-src.checked,500);
-        src.checked=now;
-        TraceScope traceScope(src.geometry);
-        Vec pos=src.pos;
-        Vec d{pos.x-listener.x,pos.y-listener.y,pos.z-listener.z};
-        float metres=magnitude(d);
-        EarlyPaths paths{};
-        WallReturns wallsFound{};
-        src.route=0;
-        farReturn[slot]=0;
-        float visibility=1.f;
-        float materialBands[3]={1.f,1.f,1.f};
-        if (!(metres<sourceRadius)) {
-            src.entrance=0;
-            entranceAccess[slot]=0;
-            outdoorAudible[slot]=0;wallPanOffset[slot]=0;src.connection=0;tunnelConnection[slot]=0;
-            src.surface=0;surfaceWeight[slot]=0;
-            emitterRoofPercent[slot]=0;
-            src.send=0;src.roomSend=0;src.targetLoss=0;
-            if(useField && metres<fieldRadius.load()){
-                Vec direction=unit(d);
-                if(distance(listener,direction,metres)>=metres-.06f){
-                    float nearWall=std::min({distance(pos,{1,0,0},40),distance(pos,{-1,0,0},40),
-                        distance(pos,{0,1,0},40),distance(pos,{0,-1,0},40)});
-                    farReturn[slot]=int(1000*(.12f+.5f*(1.f-nearWall/40.f)));
-                    AcquireSRWLockExclusive(&sceneLock);sceneView.directions[slot]=direction;ReleaseSRWLockExclusive(&sceneLock);
-                }
-            }
-        }
-        else {
-            auto trace=[&](Vec o,Vec dir,float range){--budget;return distance(o,dir,range);};
-            float transmitted=.035f, highRatio=1.f;
-            const float emitterRadius=src.geometry.floorImpact?.14f:.85f;
-            measureDirect(src,pos,d,metres,emitterRadius,src.event==entryExitDoor,budget,materialBands,trace);
-            if(src.event!=entryExitDoor && live::started && metres>.05f){
-                visibility=1.f-src.shadow;
-                transmitted=std::clamp((materialBands[0]+materialBands[1]+materialBands[2])/3.f,.001f,1.f);
-                float broadband=visibility+src.shadow*transmitted;
-                highRatio=std::clamp((visibility+src.shadow*materialBands[2])/broadband,.12f,1.f);
-            }
-            Vec right=read<Vec>(0xB6F028+0x974);
-            src.pan=std::clamp((d.x*right.x+d.y*right.y+d.z*right.z)/std::max(metres,1.f),-1.f,1.f);
-            // Measure confinement at the emitter, including open streets with facing walls.
-            float wallReturn=0.f,ceilingReturn=0.f;
-            Vec directionMoment{};float wallEnergy=0.f;
-            SurfacePlane facades[8]{};unsigned facadeCount=0;
-            auto surfaceProbe=[&](Vec direction,float range,float& strongest){
-                SurfacePlane plane{};
-                --budget;
-                bool hit=castRay(pos,advance(pos,direction,range),plane.hit,plane.entity);
-                float metres=hit?std::clamp(dot3(difference(plane.hit.point,pos),direction),0.f,range):range;
-                unsigned char material=hit?plane.hit.material:0;
-                float response=surfaceReturn(metres,range,live::surface(material)->absorption[1]);
-                if(direction.z==0 && response>0)facades[facadeCount++]=plane;
-                strongest=std::max(strongest,response);
-                if(direction.z==0 && response>0){
-                    float energy=response*response;
-                    Vec point=advance(pos,direction,metres);
-                    directionMoment=advance(directionMoment,unit(difference(point,listener)),energy);
-                    wallEnergy+=energy;
-                }
-                return metres;
-            };
-            float ceiling=surfaceProbe({0,0,1},probeRadius,ceilingReturn);
-            float roof=roofProximity(ceiling);
-            emitterRoofPercent[slot]=int(100*roof);
-            float east=surfaceProbe({1,0,0},40,wallReturn);
-            float widthX=east+surfaceProbe({-1,0,0},40,wallReturn);
-            float north=surfaceProbe({0,1,0},40,wallReturn);
-            float widthY=north+surfaceProbe({0,-1,0},40,wallReturn);
-            if(ceiling>=probeRadius-.2f){
-                for(float x:{-.7071068f,.7071068f})for(float y:{-.7071068f,.7071068f})
-                    surfaceProbe({x,y,0},40,wallReturn);
-            }
-            float walls=std::clamp((56.f-std::min(widthX,widthY))/44.f,0.f,1.f);
-            if(ceiling<probeRadius-.2f){
-                float shared=largeRoomAmount.load()*std::clamp(1.f-metres/probeRadius,0.f,1.f);
-                roof=std::max(roof,shared);
-                walls=std::max(walls,shared);
-                emitterRoofPercent[slot]=int(100*roof);
-            }
-            float localRoom=walls*(.52f+.48f*roof)*(1.f-enclosedAmount.load()*(1.f-entranceLeak));
-            // Some material-transmitted energy still excites the indirect field when the
-            // budgeted corner search misses. The room path is an energy envelope.
-            float transfer=(1.f-src.shadow)+src.shadow*std::sqrt(transmitted);
-            bool narrow=findRoute(src,pos,d,metres,right,budget,trace);
-            src.targetLoss=-20.f*std::log10(std::max(.001f,1-src.shadow+src.shadow*transmitted));
-            if(narrow)src.targetLoss*=.3f;
-            if(src.route>0){
-                transfer+=(1.f-transfer)*src.route/(.9f*src.shadow);
-                float direct=std::pow(10.f,-src.targetLoss/20.f);
-                src.targetLoss=-20.f*std::log10(std::min(1.f,std::hypot(direct,src.route)));
-            }
-            // Single outdoor facade: validate both legs even when the listener has no nearby walls.
-            float openPath=(1.f-roof)*(1.f-enclosedAmount.load());
-            if(openPath>.01f && facadeCount){
-                auto reflected=firstBounce(pos,metres,right,bounceBudget,facades,facadeCount);
-                // Allow a weaker scattered return from a visible patch when
-                // the specular point is beyond the edge of a finite facade.
-                if(reflected.peak()==0 && bounceBudget>0){
-                    for(unsigned j=0;j<facadeCount && bounceBudget>0;j++){
-                        auto& face=facades[j].hit;
-                        Vec incoming=difference(face.point,listener);
-                        float leg=magnitude(incoming), sourceLeg=magnitude(difference(face.point,pos));
-                        if(leg<.1f || dot3(difference(pos,face.point),face.normal)*dot3(difference(listener,face.point),face.normal)<=0)continue;
-                        --bounceBudget;
-                        if(distance(listener,unit(incoming),leg)<leg-.12f)continue;
-                        float gain=.36f*surfaceReturn(sourceLeg,40,live::surface(face.material)->absorption[1]);
-                        auto patch=arrival(leg+sourceLeg,metres,gain,dot3(unit(incoming),right));
-                        patch.bearing=unit(incoming);
-                        reflected.include(patch);
-                    }
-                }
-                for(auto path:reflected.side){
-                    path.gain*=openPath*(.35f+.65f*wallReturn);
-                    localRoom=std::max(localRoom,.42f*path.gain/.44f);
-                    wallsFound.include(path);
-                }
-            }
-            // Preserve a single wall's level while sharing it across both arrivals.
-            float total=wallsFound.side[0].gain+wallsFound.side[1].gain;
-            if(total>0.f){
-                for(unsigned side=0;side<2;side++){
-                    paths.wall[side]=wallsFound.side[side];
-                    paths.wall[side].gain*=wallsFound.peak()/total;
-                }
-            }
-            float coupling=0.f; Vec mouthDirection{};
-            const NearbySpace* selected=nullptr;
-            const NearbySpace* second=nullptr;float secondGain=0;
-            float sourceLeg=0,earLeg=0;
-            for(const auto& candidate:neighbours){
-                if(candidate.strength<=0)continue;
-                float a=magnitude(difference(candidate.point,pos)),b=magnitude(difference(candidate.point,listener));
-                float strength=candidate.strength*(1.f-enclosedAmount.load()*entranceLeak)/
-                               (1.f+.024f*(a+b));
-                if(b>48.f || a>75.f)continue;
-                if(strength>coupling){
-                    second=selected;secondGain=coupling;
-                    selected=&candidate;coupling=strength;sourceLeg=a;earLeg=b;
-                }else if(strength>secondGain){second=&candidate;secondGain=strength;}
-            }
-            for(int attempt=0;selected && attempt<2;attempt++){
-                sourceLeg=magnitude(difference(selected->point,pos));
-                earLeg=magnitude(difference(selected->point,listener));
-                mouthDirection=unit(difference(selected->point,listener));
-                if(trace(listener,mouthDirection,earLeg)<earLeg-.08f ||
-                   trace(pos,unit(difference(selected->point,pos)),sourceLeg)<sourceLeg-.08f){
-                    selected=second;coupling=attempt==0?secondGain:0.f;continue;
-                }
-                paths.entryEcho=arrival(sourceLeg+earLeg+4.f,metres,.63f*coupling,dot3(right,mouthDirection));
-                break;
-            }
-            Vec arrival=src.route>0 ? Vec{src.entry.x-listener.x,src.entry.y-listener.y,src.entry.z-listener.z} : d;
-            AcquireSRWLockExclusive(&sceneLock);
-            Vec sourceDirection=unit(arrival);
-            float reflectionMix=wallReturn*std::clamp(1.f-src.shadow,0.f,1.f);
-            Vec wallDirection=wallEnergy>.001f?advance({},directionMoment,1.f/wallEnergy):sourceDirection;
-            Vec fieldDirection=advance(sourceDirection,difference(wallDirection,sourceDirection),reflectionMix);
-            float mouthShare=coupling/(localRoom+coupling+.001f);
-            sceneView.directions[slot]=advance(fieldDirection,difference(mouthDirection,fieldDirection),mouthShare);
-            ReleaseSRWLockExclusive(&sceneLock);
-            wallEq[slot]=directOcclusion?int(-2000.f*std::log10(highRatio)*(1-src.route)):0;
-            auto follow=[elapsed](float old,float target){
-                float tau=target<old?.32f:.09f;
-                return old+(target-old)*(1.f-std::exp(-elapsed/tau));
-            };
-            src.entrance=follow(src.entrance,std::min(1.f,1.f-src.shadow+src.route));
-            entranceAccess[slot]=src.entrance;
-            float access=std::clamp(1.f-src.shadow+src.route,0.f,1.f);
-            float connected=0.f;
-            if(metres>12.f && roof*walls>.05f && access>.05f && enclosedAmount.load()>.05f){
-                Vec middle=advance(listener,d,.5f);
-                float midRoof=trace(middle,{0,0,1},probeRadius);
-                connected=enclosedAmount.load()*roof*walls*access*
-                    std::clamp((probeRadius-midRoof)/(.2f*probeRadius),0.f,1.f);
-            }
-            src.connection=follow(src.connection,connected);
-            tunnelConnection[slot]=src.connection;
-            outdoorAudible[slot]=openPath*wallReturn*float(wallsFound.peak()>0);
-            float wallPan=wallEnergy>.001f?dot3(directionMoment,right)/wallEnergy:src.pan;
-            float roomPan=src.pan+(wallPan-src.pan)*wallReturn*access;
-            wallPanOffset[slot]=roomPan+mouthShare*(dot3(right,mouthDirection)-roomPan)-src.pan;
-            src.surface=follow(src.surface,tunnelWeight(wallReturn,ceilingReturn,roof*walls,enclosedAmount.load()));
-            surfaceWeight[slot]=src.surface;
-            src.roomSend=follow(src.roomSend,std::max(localRoom*transfer,coupling));
-            src.send=follow(src.send,transfer*(1.f-.45f*localRoom));
-
-        }
-        AcquireSRWLockExclusive(&sceneLock); sceneView.paths[slot]=paths; ReleaseSRWLockExclusive(&sceneLock);
+        auto response=measureSource(src,now,budget,bounceBudget);
+        AcquireSRWLockExclusive(&sceneLock);
+        sceneView.response[slot]=response;
+        ReleaseSRWLockExclusive(&sceneLock);
+        wallEq[slot]=response.eq;
         if(directfx::attached[slot]){
             auto& control=directfx::controls[slot];
-            control.visibility=directOcclusion?visibility:1.f;
-            for(int k=0;k<3;k++){
-                float detour=(src.shadow>.001f)?src.route/src.shadow:0.f;
-                control.transmission[k]=directOcclusion?blockedTransfer(sdkGain(materialBands[k]),detour,k):1.f;
-                control.air[k]=1.f; // AirPath handles distance once, at the native sample rate.
-            }
+            control.visibility=response.visibility;
+            for(int k=0;k<3;k++)control.transmission[k]=response.transmission[k];
         }
-        sourceRoom[slot]=int(src.roomSend*1000);
-        sends[slot]=int(src.send*1000);
-        pans[slot]=int(src.pan*1000);
-        shadows[slot]=int(src.shadow*1000);
     }
 }
 
@@ -1061,6 +859,7 @@ void refreshStaticWater(){
     for(int slot=0;slot<count;slot++){
         auto channel=read<uintptr_t>(hardware+0xe64+4*slot);
         if(!channel || channel==stream || directfx::waterAttached[slot]){waterCopies[slot].forget();continue;}
+        if(!waterCopies[slot].active() && immersion::listener.load()==0 && immersion::source[slot].load()==0)continue;
         waterCopies[slot].update(read<IDirectSoundBuffer*>(channel+8),read<uintptr_t>(channel+0x84),immersion::channel(slot));
     }
 }
@@ -1068,6 +867,7 @@ void refreshStaticWater(){
 // The mixer queries playback state but never locks the game's playback buffer.
 HRESULT WINAPI play(IDirectSoundBuffer* b,uintptr_t channel,DWORD flags) {
     auto nativePlay=[&](){return b->Play(0,0,flags);};
+    if(!b)return E_POINTER;
     if(!ready.load())return nativePlay();
     WAVEFORMATEX fmt{}; DSBCAPS caps{}; caps.dwSize=sizeof(caps);
     if (FAILED(b->GetFormat(&fmt,sizeof(fmt),nullptr)) || fmt.wFormatTag!=WAVE_FORMAT_PCM ||
@@ -1081,7 +881,7 @@ HRESULT WINAPI play(IDirectSoundBuffer* b,uintptr_t channel,DWORD flags) {
     if(GetCurrentThreadId()==gameThread && !directfx::waterAttached[physical])
         waterCopies[physical].update(b,read<uintptr_t>(channel+0x84),immersion::channel(physical));
     Voice fresh{};
-    if(!directfx::attached[physical] && (caps.dwFlags&DSBCAPS_CTRLFX))fresh.airEq=getAirEq(b);
+    if(eqAttached[physical] && (caps.dwFlags&DSBCAPS_CTRLFX))fresh.airEq=getAirEq(b);
     fresh.looping=(flags&DSBPLAY_LOOPING)!=0;
     fresh.samples=caps.dwBufferBytes/2;
     fresh.bankRate=fmt.nSamplesPerSec;
@@ -1144,586 +944,13 @@ HRESULT WINAPI play(IDirectSoundBuffer* b,uintptr_t channel,DWORD flags) {
 }
 
 #include "external_geometry.h"
+#include "external_response.h"
 #include "external_bass.h"
 #include "external_openal.h"
 #include "external_imports.h"
 
-struct MixBuses {
-    float *mono,*side,*room,*fieldMono;
-    void add(int i,const std::array<float,4>& v,float gain=1.f){
-        
-        mono[i]+=v[0]*gain;side[i]+=v[1]*gain;
-        room[2*i]+=v[2]*gain;room[2*i+1]+=v[3]*gain;
-    }
-    void fade(std::array<float,4>& last){
-        for(int i=0;i<128;i++)add(i,last,1.f-(i+1)/128.f);
-        last={};
-    }
-};
-
-immersion::Transmission emitterWater[64],listenerWater[2];
-
-bool mixVoice(Voice& v,MixBuses buses,bool active,unsigned queuedFrames,EarlyPaths paths,ArrivalQueue& queue) {
-    auto fadeVoice=[&](){
-        buses.fade(v.lastBus);
-        if(buses.fieldMono){
-            for(int i=0;i<128;i++)buses.fieldMono[i]=v.lastAmbient*(1.f-(i+1)/128.f);
-        }
-        v.lastAmbient=0;
-    };
-    DWORD status,hz,bytePos;
-    auto b=v.buffer;
-    if(FAILED(b->GetStatus(&status))){fadeVoice();return false;}
-    if(!(status&DSBSTATUS_PLAYING)){
-        fadeVoice();v.synced=false;
-        return v.looping; // GTA can resume the same buffer without invoking the hooked Play site.
-    }
-    LONG volume;
-    if (!active || !spatialVoice[v.channel] || FAILED(b->GetVolume(&volume)) || (volume+losses[v.channel].load()<=-7000 && (std::max(tunnelConnection[v.channel].load(),outdoorAudible[v.channel].load())<.05f || volume<=-10000)) ||
-        FAILED(b->GetFrequency(&hz)) || hz==0 || hz>200000 ||
-        FAILED(b->GetCurrentPosition(&bytePos,nullptr))) { fadeVoice();v.synced=false; return true; }
-    double step=double(hz)/Room::rate;
-    double actual=(bytePos/2)%v.samples;
-    if (actual<v.lastPosition) v.intro=false;
-    v.lastPosition=DWORD(actual);
-    // A looping DirectSound buffer can contain several copies of the same
-    // sound-bank loop. Resetting at the buffer boundary can skip part of a cycle.
-    const DWORD loopFrames=v.pcmSamples-v.prefix;
-    bool resync=!v.synced || (!v.looping && std::abs(actual-v.cursor)>hz*.09);
-    double target=actual;
-    if(v.looping){
-        if(v.intro && actual>=v.samples-v.prefix)target=actual-(v.samples-v.prefix);
-        else target=v.prefix+std::fmod(actual,double(loopFrames));
-        target+=queuedFrames*step;
-        if(target>=v.pcmSamples)target=v.prefix+std::fmod(target-v.prefix,double(loopFrames));
-        if(!resync && target>=v.prefix && v.cursor>=v.prefix){
-            double error=phaseDifference(target,v.cursor,loopFrames);
-            // Ignore normal DirectSound cursor jitter. Confirm a large error over several blocks.
-            if(std::abs(error)>hz*.038){
-                if(++v.offPhase>=4){resync=true;}
-            }else{
-                v.offPhase=0;
-                if(std::abs(error)>hz*.010)step*=1.+std::clamp(error/hz*.1,-.002,.002);
-            }
-        }
-    }
-    if(resync){v.cursor=target;v.synced=true;v.offPhase=0;}
-    if(!v.looping && v.cursor>=v.pcmSamples){fadeVoice();return true;}
-    DWORD start=DWORD(v.cursor);
-    double frac=v.cursor-start;
-    auto sample=[&](DWORD idx)->float {
-        DWORD pos=start+idx;
-        if(!v.looping)return pos<v.pcmSamples?v.pcm[pos]:0.f;
-        if(pos<v.prefix)return v.pcm[pos];
-        DWORD offset=(pos-v.prefix)%loopFrames;
-        float value=v.pcm[v.prefix+offset];
-        // Remove an endpoint step without changing the loop period or pitch.
-        DWORD ramp=std::min<DWORD>(loopFrames/4,std::max<DWORD>(1,hz/500));
-        if(offset<ramp){
-            float t=1.f-float(offset)/ramp;
-            value+=(float(v.pcm[v.pcmSamples-1])-v.pcm[v.prefix])*t*t;
-        }
-        return value;
-    };
-    float sourceGain=std::pow(10.f,std::min(0.f,float(volume+losses[v.channel].load()))/2000.f)/32768.f;
-    float metres=.1f*airDistance[v.channel].load();
-    float airDb=std::min(30.f,airDbPerMetre[3]*metres);
-    int eqStep=std::min(60,int((airDb+.01f*wallEq[v.channel].load())*2+.5f));
-    DWORD eqTime=GetTickCount();
-    if(v.airEq && eqStep!=v.lastEq && (!v.nextEq || LONG(eqTime-v.nextEq)>=0)){
-        eqStep=v.lastEq+std::clamp(eqStep-v.lastEq,-3,3);
-        v.nextEq=eqTime+32;
-        DSFXParamEq params{8000.f,24.f,-.5f*eqStep};
-        if(SUCCEEDED(v.airEq->SetAllParameters(&params)))v.lastEq=eqStep;
-    }
-    float highBand=std::pow(10.f,-std::min(15.f,.09f*metres)/20.f);
-    float emitted=std::pow(10.f,emissionDb[v.channel].load()/2000.f);
-    float distanceMix=std::clamp((metres-12.f)/88.f,0.f,1.f);
-    sourceGain*=returnGain(.01f*coverPercent.load(),.01f*emitterRoofPercent[v.channel].load(),metres,farGainDb.load(),emitted,entranceAccess[v.channel].load());
-    // Recover return energy only when both endpoints have overhead cover.
-    const float unboostedGain=sourceGain;
-    sourceGain*=1.f+1.55f*corridorAmount.load()*.01f*emitterRoofPercent[v.channel].load();
-    sourceGain*=std::pow(10.f,.05f*tunnelBoostDb.load()*surfaceWeight[v.channel].load());
-    // Engine loops already sustain the room. Limit the extra tunnel gain for them.
-    if(engineVoice[v.channel])sourceGain=std::min(sourceGain,unboostedGain*1.12f);
-    if(speech[v.channel])sourceGain*=speechMix.load();
-    float quietFloor=quietFloorGain.load();
-    float gain=(sends[v.channel].load()*0.001f)*sourceGain;
-    float recover=tunnelRecoveryDb(metres,tunnelConnection[v.channel].load(),farGainDb.load(),
-                                   emissionDb[v.channel].load()*.01f,(volume+losses[v.channel].load())*.01f);
-    float localGain=sourceGain*sourceRoom[v.channel].load()*.001f*std::pow(10.f,.05f*recover);
-    // Distant traffic and ambient banks can excite a quiet directional bed even on open streets.
-    float ambientSend=buses.fieldMono && ambientVoice[v.channel] ?
-        .12f*distanceMix*sourceGain*sends[v.channel].load()*.001f : 0.f;
-    if(buses.fieldMono)ambientSend+=sourceGain*.001f*farReturn[v.channel].load();
-    float fieldTarget=buses.fieldMono?fieldDistanceGain(metres,float(fieldRadius.load())):0.f;
-    // The output block already crossfades on synchronization. Start the room
-    // send at its measured level so its slower tracking filter preserves attacks.
-    if(resync)v.roomGain=localGain;
-    // Keep the measured delay fixed between geometry updates. Smoothing a
-    // moving read offset would pitch-shift sustained notes such as horns.
-    const float coverageBefore=v.bounceCoverage;
-    constexpr float follow=.064493f; // 8 ms block, 120 ms time constant
-    const bool measured=paths.wall[0].gain>0 || paths.wall[1].gain>0;
-    v.bounceCoverage+=follow*(float(measured)-v.bounceCoverage);
-    const int stretch=echoStretch.load();
-    for(unsigned side=0;side<2;side++){
-        auto& path=paths.wall[side];
-        const auto& old=v.lastPaths.wall[side];
-        float target=path.gain;
-        if(target==0.f)path=old;
-        if(old.gain>0.f)path.pan=old.pan+follow*(path.pan-old.pan);
-        path.gain=resync?target:old.gain+follow*(target-old.gain);
-        if(target==0.f && path.gain<.0001f)path={};
-        v.nearWall[side].update(path,v.looping,resync || stretch!=v.wallStretch,stretch);
-    }
-    v.wallStretch=stretch;
-    // Per-channel state belongs to the worker. A new sound starts with clean history.
-    auto& sub=emitterWater[v.channel];
-    const auto medium=immersion::settings(immersion::source[v.channel].load()*(1.f-immersion::listener.load()));
-    if(resync)sub.clear();
-    auto resample=[&](int i){
-        const double p=frac+i*step;
-        const DWORD j=DWORD(p);
-        const float x=sample(j);
-        return x+float(p-j)*(sample(j+1)-x);
-    };
-    float sourcePCM[frames];
-    const bool throughWater=sub.needsAudio(medium.wet);
-    if(throughWater){
-        for(int i=0;i<frames;i++)sourcePCM[i]=resample(i)/32768.f;
-        for(unsigned i=0;i<frames;i+=immersion::block)sub.process(sourcePCM+i,medium);
-    }else sub.noteDry();
-    auto before=v.lastBus;
-    float panTarget=pans[v.channel].load()*.001f;
-    const float wallOffset=wallPanOffset[v.channel].load();
-    float edgeFilter=.87f-.66f*shadows[v.channel].load()*.001f;
-    for (int i=0;i<frames;i++) {
-        float raw=throughWater?32768.f*sourcePCM[i]:resample(i);
-        v.airLow+=.48f*(raw-v.airLow);
-        raw=v.airLow+highBand*(raw-v.airLow);
-        float intensity=std::abs(raw)*emitted/32768.f;
-        v.envelope+=(intensity-v.envelope)*(intensity>v.envelope?.024f:.00038f);
-        raw*=quietFloor+(1.f-quietFloor)*std::min(1.f,v.envelope*3.f);
-        v.roomGain+=.0006f*(localGain-v.roomGain);
-        v.gain+=(gain-v.gain)*0.025f;
-        float value=v.gain*raw;
-        v.shade+=edgeFilter*(value-v.shade);
-        v.pan+=.001f*(panTarget-v.pan);
-        float roomSample=raw*v.roomGain;
-        v.roomPan+=.001f*(std::clamp(v.pan+wallOffset,-1.f,1.f)-v.roomPan);
-        v.lastBus={v.shade,v.shade*v.pan,
-                   roomSample*(1-.85f*v.roomPan),roomSample*(1+.85f*v.roomPan)};
-        if(resync && i<128)for(unsigned k=0;k<before.size();++k)
-            v.lastBus[k]=before[k]+(v.lastBus[k]-before[k])*((i+1)/128.f);
-        float t=float(i+1)/frames;
-        float earlySample=raw*sourceGain;
-        for(unsigned side=0;side<2;side++){
-            queue.add(i,v.lastPaths.wall[side],earlySample*(1.f-t));
-            queue.add(i,paths.wall[side],earlySample*t);
-        }
-        queue.add(i,v.lastPaths.entryEcho,earlySample*(1.f-t));
-        queue.add(i,paths.entryEcho,earlySample*t);
-        float replaced=coverageBefore+t*(v.bounceCoverage-coverageBefore);
-        auto bus=v.lastBus;bus[0]*=1.f-replaced;bus[1]*=1.f-replaced;
-        buses.add(i,bus);
-        if(buses.fieldMono){
-            v.fieldLevel+=.001f*(fieldTarget-v.fieldLevel);
-            v.ambientGain+=.001f*(ambientSend-v.ambientGain);
-            float value=v.fieldLevel*(.5f*(v.lastBus[2]+v.lastBus[3])+v.ambientGain*raw);
-            if(resync && i<128)value=v.lastAmbient+(value-v.lastAmbient)*(i+1)/128.f;
-            buses.fieldMono[i]=value;
-            if(i==frames-1)v.lastAmbient=value;
-        }
-    }
-    v.lastPaths=paths;
-    v.cursor+=frames*step;
-    if(v.looping && v.cursor>=v.pcmSamples){
-        v.cursor=v.prefix+std::fmod(v.cursor-v.prefix,double(loopFrames));
-    }
-    return true;
-}
-
-template<bool Player>
-void render(short* out,SteamReturn& steam,SteamReturn (&emit)[2], SoundField& field,unsigned queuedFrames,float* protectedDry,bool protect,bool retire=false) {
-    static Room room,longRoom{true};
-    static WetLimiter<frames> limiter;
-    static ArrivalQueue queue;
-    WetLimiter<frames>::Block wetBlock{};
-    float roomIn[frames*2]{};
-    float input[frames]{},stereoSide[frames]{};
-    int state=retire || GetTickCount()-lastFrame.load()>1500 ? -1 : enclosure.load();
-    static float early[2][16384]{},wallGain[2]{},farMix[2]{},axialMix=0,covered=0,diffuse=0;
-    static ReturnDiffusion diffusion[2];
-    static ReflectionTone tone[2][2];
-    static DirectTone equalizer[2][2];
-    static bool eqReady=false;
-    if(!eqReady){for(auto& bus:equalizer)for(auto& eq:bus)eq.configure(Room::rate);eqReady=true;}
-    static unsigned lastScene{};
-    const unsigned generation=sceneGeneration.load();
-    const bool resetScene=generation!=lastScene;
-    lastScene=generation;
-    const float hall=largeRoomAmount.load();
-    float settings[2][3];static float smooth[2][3]={{1,1,1},{1,1,1}};
-    for(int b=0;b<2;b++)for(int k=0;k<3;k++){
-        smooth[b][k]+=.15f*(wetEq[b][k].load()-smooth[b][k]);
-        settings[b][k]=smooth[b][k];
-    }
-    float echo[2*frames]{};
-    static unsigned head;
-    float metres[]={lateralRange[0].load(),lateralRange[1].load()};
-    float farTarget[2],gains[2];
-    for(int ch=0;ch<2;ch++) {
-        farTarget[ch]=std::clamp((metres[ch]-3)/22,0.f,1.f);
-        gains[ch]=1.20f*lateralReturn[ch].load();
-    }
-    static float level;
-    float blockWet=wet.load();
-    float target=std::max(state,0)*0.001f*blockWet;
-    SceneView view;
-    AcquireSRWLockShared(&sceneLock);view=sceneView;ReleaseSRWLockShared(&sceneLock);
-    static float blend=0.f;
-    static float decayEnvelope=450.f, bassReturn[2]{};
-    static bool silent=false;
-    static float low[2][2]{},hallBass[2]{};
-    static float lateLow[2]{};
-    static Room emitterFallback[2];
-    static int lastStretch=100,lastEchoDelay=0,lastPreDelay=0;
-    static float delayed[2][2][8192]{};
-    static unsigned delayHead=0;
-    static float taps[2][8192]{};static unsigned tapHead=0;
-    static float soft=0,enclosedMix=0,corridorMix=0;
-    static float sizeMix=0,skyBlend=0,urbanGain=1,city=0;
-    if(resetScene || (state<0 && !silent)){
-        for(auto& channel:diffusion)channel={};
-        listenerWater[Player].clear();
-        std::memset(low,0,sizeof low);
-        std::fill_n(hallBass,2,0.f);
-        std::memset(delayed,0,sizeof delayed);
-        std::memset(taps,0,sizeof taps);
-        std::memset(queue.stereo,0,sizeof queue.stereo);
-        steam.clear<frames>(resetScene);
-        for(auto& e:emit)e.clear<frames>(resetScene);
-        for(auto& r:emitterFallback)r.clear();
-        for(auto& ch:early)std::fill_n(ch,16384,0.f);
-        for(auto& bus:tone)for(auto& f:bus)f={};
-        for(auto& bus:equalizer)for(auto& f:bus)f.clear();
-        room.clear();longRoom.clear();limiter={};
-        covered=diffuse=blend=level=0;
-        std::fill_n(lateLow,2,0.f);
-        std::fill_n(bassReturn,2,0.f);
-        decayEnvelope=450.f;
-        if(resetScene){
-            std::memset(field.previous,0,sizeof field.previous);
-            if constexpr(!Player)for(auto& filter:emitterWater)filter.clear();
-            if(field.available)field.resetDecoder(field.dec);
-            std::fill_n(wallGain,2,0.f);std::fill_n(farMix,2,0.f);
-            soft=axialMix=enclosedMix=corridorMix=sizeMix=skyBlend=city=0.f;
-            urbanGain=1.f;
-        }
-    }
-    silent=state<0;
-    bool enabled=useField.load(), spatial=state>=0 && field.available && (enabled || blend>0.f);
-    static bool previousSpatial=false;
-    if(!spatial && previousSpatial && !resetScene)field.resetDecoder(field.dec);
-    previousSpatial=spatial;
-    if(spatial)std::memset(field.mix,0,sizeof(field.mix));
-    MixBuses buses{input,stereoSide,roomIn,nullptr};
-    static float directional[64][frames];
-    const int stretch=echoStretch.load();
-    bool mixed[64]{};
-    AcquireSRWLockExclusive(&voiceLock);
-    buses.fade(retiredBus[Player]);
-    auto outgoing=retiredField[Player];
-    retiredField[Player].fill(0.f);
-    for(auto& v:voices){
-        if(!v.buffer || v.isPlayer!=Player)continue;
-        if constexpr(Player)if(v.player){
-            v.player->setRoute(protect);
-            if(v.player->diverted)v.player->mix(v.buffer,v.pcm.get(),v.pcmSamples,v.prefix,v.samples,
-                v.bankRate,v.looping,v.intro,queuedFrames,pans[v.channel].load()*.001f,protectedDry);
-        }
-        int slot=v.channel;
-        float* mono=directional[slot];
-        if(spatial){std::fill_n(mono,frames,0.f);buses.fieldMono=mono;}
-        for(auto& bounce:view.paths[slot].wall){
-        if(bounce.gain>0 && magnitude(bounce.bearing)>.5f){
-            auto dir=audioVector(bounce.bearing),right=view.camera.right;
-            bounce.pan=std::clamp(dir.x*right.x+dir.y*right.y+dir.z*right.z,-1.f,1.f);
-        }
-        bounce.delay=(bounce.delay*stretch+50)/100;
-        }
-        view.paths[slot].entryEcho.delay=(view.paths[slot].entryEcho.delay*stretch+50)/100;
-        bool keep=mixVoice(v,buses,state>=0,queuedFrames,view.paths[slot],queue);
-        mixed[slot]=spatial;
-        if(!keep){v.buffer->Release();v={};}
-    }
-    ReleaseSRWLockExclusive(&voiceLock);
-    float arrivals[frames*2];queue.drain(arrivals,frames);
-    if(spatial){
-        for(int slot=0;slot<64;slot++){
-            if(outgoing[slot]!=0){
-                for(int k=0;k<4;k++){
-                    float last=field.previous[slot][k]*outgoing[slot];
-                    for(int i=0;i<128;i++)field.mix[k][i]+=last*(1.f-(i+1)/128.f);
-                }
-            }
-            auto* mono=directional[slot];
-            if(mixed[slot] && std::any_of(mono,mono+frames,[](float x){return x!=0.f;}))
-                field.add(slot,mono,view.directions[slot]);
-        }
-        field.spatialize(roomIn,view,enabled?1.f:0.f,blend);
-    }
-    if(state<0){std::fill_n(out,frames*2,0);return;}
-    if constexpr(!Player)bass3d::mix(input,stereoSide,frames);
-    float diffuseTarget=diffusionPercent.load()*.01f;
-    float coverTarget=coverPercent.load()*.01f;
-    float axialTarget=std::clamp((spanMetres.load()-24)/82.f,0.f,1.f);
-    soft+=.04f*(materialPercent.load()*.01f-soft);
-    float high=reflectedHigh.load()*(1.f-.58f*soft);
-    // One update per 8 ms block. Let energy stored under the roof ring out at the exit.
-    float wantedDecay=float(decayMs.load());
-    decayEnvelope+=(wantedDecay-decayEnvelope)*(wantedDecay>decayEnvelope?.035f:(wantedDecay<800.f && enclosedAmount.load()>.75f?.035f:.005f));
-    const float duration=.01f*decayPercent.load();
-    const float lowTime=.01f*lowDecayPercent.load(),highTime=.01f*highDecayPercent.load();
-    const int echoOffset=32*echoDelayMs.load(),lateOffset=32*preDelayMs.load();
-    int decay=int(decayEnvelope);
-    room.setDecay(int(duration*std::min(decay,1050)));
-    if(!steam.effect)longRoom.setDecay(int(duration*decay));
-    enclosedMix+=.045f*(enclosedAmount.load()-enclosedMix);
-    corridorMix+=.045f*(corridorAmount.load()-corridorMix);
-    float emitterSeconds=duration*(std::max(1.65f,neighbouringDecay.load())*(1.f-enclosedMix)+enclosedMix*decayEnvelope*.001f);
-    float sizeTarget=std::clamp((decay-430)/1250.f,0.f,1.f);
-    float lateInput[frames]{}, lateOutput[frames]{};
-    auto stretchedTap=[&](const float* line,unsigned at,unsigned mask,unsigned n,int i){
-        auto read=[&](int percent){return line[(at-(n*percent+50)/100)&mask];};
-        float current=read(stretch);
-        if(stretch==lastStretch)return current;
-        float old=read(lastStretch);
-        return old+(current-old)*float(i+1)/frames;
-    };
-    city+=.045f*(cityReturn.load()-city);
-    skyBlend+=.1f*(openSky.load()-skyBlend);
-    urbanGain+=.05f*(1.f+streetGain.load()*(streetBoost.load()-1.f)-urbanGain);
-    for (int i=0;i<frames;i++) {
-        level+=(target-level)*0.00009f;
-        float send=input[i]*level;
-        diffuse+=.00009f*(diffuseTarget-diffuse);
-        covered+=.00009f*(coverTarget-covered);
-        axialMix+=.00009f*(axialTarget-axialMix);
-        early[0][head]=send-.75f*level*stereoSide[i];
-        early[1][head]=send+.75f*level*stereoSide[i];
-        float wall[2];
-        for (int ch=0;ch<2;ch++) {
-            // Fixed read offsets keep each return at the original pitch. Only
-            // the amplitudes change as the room estimate changes.
-            wallGain[ch]+=.00010f*(gains[ch]-wallGain[ch]);
-            farMix[ch]+=.00008f*(farTarget[ch]-farMix[ch]);
-            auto tap=[&](unsigned n) { return stretchedTap(early[ch],head,16383,n,i); };
-            const unsigned spread=ch*47;
-            float close=.62f*tap(349+spread)+.38f*tap(719+spread);
-            float distant=.58f*tap(1777+spread)+.42f*tap(3083+spread);
-            float gain=wallGain[ch];
-            float mix=farMix[ch];
-            wall[ch]=gain*(close+(distant-close)*mix);
-            float shortAxis=tap(1597+ch*103),longAxis=tap(3863+ch*193);
-            float axis=shortAxis+(longAxis-shortAxis)*axialMix;
-            wall[ch]+=.48f*covered*axis;
-            wall[ch]+=corridorMix*(.40f*axis+.25f*tap(4871+ch*107));
-        }
-        head=(head+1)&16383;
-        float excite=diffuse*(.90f*send+.15f*(wall[0]+wall[1]));
-        sizeMix+=0.00022f*(sizeTarget-sizeMix);
-        float l,r,longL,longR;
-        room.tick(excite*(1-sizeMix),l,r);
-        if (steam.effect) {
-            lateInput[i]=excite*(.4f+.6f*sizeMix);
-            l*=.6f;r*=.6f;
-            longL=longR=0;
-        } else longRoom.tick(excite*sizeMix,longL,longR);
-        l+=longL;r+=longR;
-        // Reinforce the bass already present in the late return.
-        bassReturn[0]+=.035f*(l-bassReturn[0]);
-        bassReturn[1]+=.035f*(r-bassReturn[1]);
-        l+=.50f*covered*bassReturn[0];
-        r+=.50f*covered*bassReturn[1];
-        echo[2*i]=(1.f-skyBlend+.42f*city)*wall[0]+blockWet*arrivals[2*i];echo[2*i+1]=(1.f-skyBlend+.42f*city)*wall[1]+blockWet*arrivals[2*i+1];
-        wetBlock[i*2]=l;
-        wetBlock[i*2+1]=r;
-    }
-    if (steam.effect) steam.process(lateInput,lateOutput,frames,duration*decayEnvelope*.001f,covered,soft,lowTime,highTime);
-    for (int i=0;i<frames;i++) {
-        for (int ch=0;ch<2;ch++) {
-            auto& sample=wetBlock[2*i+ch];
-            sample+=lateOutput[i];
-            hallBass[ch]+=.032f*(sample-hallBass[ch]);
-            sample+=(hall*.80f+.60f*city)*hallBass[ch];
-            for(int b=0;b<2;b++){
-                auto& x=b==0?echo[2*i+ch]:sample;
-                x=tone[b][ch].tick(x,1.f);
-                low[b][ch]+=.48f*(x-low[b][ch]);
-                x=low[b][ch]+high*(x-low[b][ch]);
-            }
-        }
-    }
-    for(int ch=0;ch<2;ch++){
-        float excitation[frames],returned[frames]{};
-        for(int i=0;i<frames;i++){
-            unsigned at=(tapHead+i)&8191;
-            float earlyReturn=.34f*stretchedTap(taps[ch],at,8191,735,i)+.24f*stretchedTap(taps[ch],at,8191,1821,i);
-            taps[ch][at]=roomIn[2*i+ch]*blockWet;
-            excitation[i]=.55f*taps[ch][(at-384)&8191];
-            echo[2*i+ch]+=(1.f-skyBlend+.42f*city)*earlyReturn;
-        }
-        if(emit[ch].effect)emit[ch].process(excitation,returned,frames,emitterSeconds,.8f,soft,lowTime,highTime);
-        else{
-            emitterFallback[ch].setDecay(int(1000.f*emitterSeconds));
-            for(int i=0;i<frames;i++){float l,r;emitterFallback[ch].tick(excitation[i],l,r);returned[i]=.5f*(l+r);}
-        }
-        for(int i=0;i<frames;i++){
-            lateLow[ch]+=.32f*(returned[i]-lateLow[ch]);
-            wetBlock[2*i+ch]+=lateLow[ch]+.32f*(returned[i]-lateLow[ch]);
-        }
-    }
-    static float echoEnabled=1.f,reverbEnabled=1.f;
-    const float reverbTarget=lateReverb.load()?1.f:0.f;
-    const float echoTarget=wallEcho.load()?1.f:0.f;
-    for(int i=0;i<frames;i++){
-      reverbEnabled+=std::clamp(reverbTarget-reverbEnabled,-1.f/256,1.f/256);
-      echoEnabled+=std::clamp(echoTarget-echoEnabled,-1.f/256,1.f/256);
-      for(int ch=0;ch<2;ch++){
-        int at=2*i+ch;
-        const unsigned pos=(delayHead+i)&8191;
-        auto delayedSample=[&](int bus,float sample,int offset,int oldOffset){
-            auto& line=delayed[bus][ch];
-            line[pos]=sample;
-            float value=line[(pos-offset)&8191];
-            if(offset==oldOffset)return value;
-            float old=line[(pos-oldOffset)&8191];
-            return old+(value-old)*float(i+1)/frames;
-        };
-        float earlySample=delayedSample(0,echo[at],echoOffset,lastEchoDelay);
-        float lateSample=delayedSample(1,wetBlock[at],lateOffset,lastPreDelay);
-        float reflected=diffusion[ch].echo(equalizer[0][ch].sample(earlySample,settings[0]));
-        float tail=equalizer[1][ch].sample(lateSample,settings[1]);
-        wetBlock[at]=echoEnabled*reflected+reverbEnabled*urbanGain*tail;
-    }
-    }
-    lastStretch=stretch;lastEchoDelay=echoOffset;lastPreDelay=lateOffset;
-    delayHead=(delayHead+frames)&8191;
-    tapHead=(tapHead+frames)&8191;
-    const auto medium=immersion::settings(immersion::listener.load());
-    for(unsigned i=0;i<frames;i+=immersion::block)
-        listenerWater[Player].process(wetBlock.data()+2*i,medium);
-    if(limiter.process(wetBlock,out) && logging.load())++limitedBlocks;
-}
-
-DWORD WINAPI worker(void*) {
-    SteamReturn steam[2],emit[2][2];
-    SoundField field[2];
-    if(steam[0].start((pluginDirectory()+L"phonon.dll").c_str(),Room::rate,frames)){
-        steam[1].startSibling(steam[0],Room::rate,frames);
-        for(int group=0;group<2;group++)if(steam[group].effect){
-            field[group].start(steam[group]);
-            for(auto& emitter:emit[group])emitter.startSibling(steam[0],Room::rate,frames);
-        }
-    }
-    sdkReverbReady=steam[0].effect!=nullptr;
-    fieldReady=field[0].available;hrtfReady=field[0].hrtf!=nullptr;
-    if(directfx::ready){
-        for(auto& water:emitterWater)water.open(directfx::api,Room::rate,1);
-        for(auto& water:listenerWater)water.open(directfx::api,Room::rate,2);
-    }
-    constexpr int blocks=8;
-    WAVEFORMATEX format{WAVE_FORMAT_PCM,2,Room::rate,Room::rate*4,4,16,0};
-    HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-    HWAVEOUT output{};
-    WAVEHDR headers[blocks]{};short data[blocks][frames*2]{};
-    int prepared=0,index=0;
-    DWORD lastOpen=GetTickCount()-1000;
-    auto closeFallback=[&](){
-        if(!output)return;
-        waveOutReset(output);
-        for(int i=0;i<prepared;i++)waveOutUnprepareHeader(output,&headers[i],sizeof(WAVEHDR));
-        waveOutClose(output);output=nullptr;prepared=0;index=0;
-    };
-    auto openFallback=[&](){
-        if(!event)return false;
-        auto error=waveOutOpen(&output,WAVE_MAPPER,&format,reinterpret_cast<DWORD_PTR>(event),0,CALLBACK_EVENT);
-        if(error!=MMSYSERR_NOERROR){output=nullptr;outputError=error;return false;}
-        for(;prepared<blocks;prepared++){
-            auto& hdr=headers[prepared];
-            hdr={};hdr.lpData=reinterpret_cast<char*>(data[prepared]);hdr.dwBufferLength=sizeof(data[0]);
-            error=waveOutPrepareHeader(output,&hdr,sizeof(hdr));
-            if(error!=MMSYSERR_NOERROR){outputError=error;closeFallback();return false;}
-        }
-        return true;
-    };
-    gameOutput::auxiliaryThread=GetCurrentThreadId();
-    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
-    ready=true;
-    bool usedFallback=false,speechRendering=false;
-    unsigned tail=0;
-    for(;;){
-        bool shared=gameOutput::live();
-        unsigned queued{};
-        if(shared){
-            if(output){closeFallback();usedFallback=false;}
-            queued=gameOutput::stems.size();
-            if(queued>=gameOutput::fillGoal.load()){
-                WaitForSingleObject(gameOutput::demand,16);continue;
-            }
-        }else{
-            if(!output){
-                AcquireSRWLockExclusive(&voiceLock);
-                for(auto& voice:voices)if(voice.player)voice.player->setRoute(false);
-                ReleaseSRWLockExclusive(&voiceLock);
-                DWORD now=GetTickCount();
-                if(now-lastOpen<1000){Sleep(20);continue;}
-                lastOpen=now;
-                if(!openFallback()){Sleep(20);continue;}
-            }
-            if(headers[index].dwFlags&WHDR_INQUEUE){WaitForSingleObject(event,16);continue;}
-            for(auto& hdr:headers)if(hdr.dwFlags&WHDR_INQUEUE)queued+=frames;
-            if(logging && usedFallback && !queued)++queueUnderruns;
-        }
-        short world[2*frames]{},playerWet[2*frames]{};
-        float playerDry[2*frames]{};
-        const unsigned generation=sceneGeneration.load();
-        const auto state=healthAudio::snapshot();
-        const bool protect=shared && gameOutput::hasSDK && !state.bypass && (state.amount>0.f || state.fade<1.f);
-        render<false>(world,steam[0],emit[0],field[0],queued,nullptr,false);
-        AcquireSRWLockShared(&voiceLock);
-        bool speechActive=std::any_of(std::begin(voices),std::end(voices),[](const Voice& v){return v.buffer && v.isPlayer;});
-        ReleaseSRWLockShared(&voiceLock);
-        if(speechActive){
-            float ms=std::max(1600.f,decayMs.load()*.0001f*decayPercent.load()*lowDecayPercent.load()+550.f);
-            tail=unsigned(std::min(ms,45000.f)*32);
-        }
-        if(speechActive || tail || speechRendering){
-            const bool clear=!speechActive && !tail;
-            render<true>(playerWet,steam[1],emit[1],field[1],queued,playerDry,protect,clear);
-            speechRendering=!clear;
-            if(!speechActive)tail-=std::min<unsigned>(tail,frames);
-        }
-        if(generation!=sceneGeneration.load())continue;
-        if(shared){
-            Stems packet[frames];
-            for(int i=0;i<frames;i++)for(int c=0;c<2;c++){
-                packet[i].world[c]=world[2*i+c]/32768.f;
-                packet[i].player[c]=playerWet[2*i+c]/32768.f+playerDry[2*i+c];
-            }
-            gameOutput::stems.push(packet,frames);
-        }else{
-            for(int i=0;i<frames*2;i++)
-                data[index][i]=short(std::clamp(int(world[i])+int(playerWet[i]),-32768,32767));
-            auto error=waveOutWrite(output,&headers[index],sizeof(WAVEHDR));
-            if(error!=MMSYSERR_NOERROR){outputError=error;closeFallback();usedFallback=false;continue;}
-            usedFallback=true;index=(index+1)%blocks;
-        }
-    }
-
-}
+#include "mixer.h"
+#include "output_worker.h"
 
 injury::Concussion concussion;
 bool explosionHooks{};
@@ -1783,8 +1010,8 @@ void writeStatus(bool force=false){
     AcquireSRWLockShared(&sceneLock);
     for(unsigned i=0;i<64;i++){
         if(sources[i].id<0 || now-sources[i].seen>200)continue;
-        for(auto path:sceneView.paths[i].wall)echoes+=path.gain>0;
-        entries+=sceneView.paths[i].entryEcho.gain>0;
+        for(auto path:sceneView.response[i].paths.wall)echoes+=path.gain>0;
+        entries+=sceneView.response[i].paths.entryEcho.gain>0;
     }
     ReleaseSRWLockShared(&sceneLock);
     FILE* file=_wfopen(logPath.c_str(),L"a");
@@ -1793,15 +1020,17 @@ void writeStatus(bool force=false){
         now,currentArea,int(stadiumActive),stadiumModel,int(enclosure.load()>=0),int(ready.load()),outputError.load());
     unsigned alSources=0, alSends=0, alBlocked=0, bassStreams=0,bassRoutes=0,alRoutes=0;
     for(const auto& source:al3d::sources)if(source.room){
-        alRoutes+=source.redirected;++alSources;alSends+=source.attached;alBlocked+=source.appliedLow<1 || source.appliedHigh<1;
+        alRoutes+=source.redirected;++alSources;alSends+=source.stream!=nullptr;alBlocked+=source.appliedLow<1 || source.appliedHigh<1;
     }
     AcquireSRWLockShared(&bass3d::lock);
     for(const auto& source:bass3d::channels)if(source.handle && source.running){
-        ++bassStreams;bassRoutes+=source.route.route>0;
+        ++bassStreams;bassRoutes+=source.emitter.route>0;
     }
     ReleaseSRWLockShared(&bass3d::lock);
     std::fprintf(file,"  external imports=%u openalSources=%u openalWet=%u openalWetStarts=%u openalOccluded=%u bass3DPlaying=%u parkedRadio=%d radioLow=%.3f radioHigh=%.3f bassRoutes=%u openalRoutes=%u radioRoute=%d radioPan=%.3f\n",
         externalAudio::installed,alSources,alSends,al3d::wetStarts,alBlocked,bassStreams,int(parkedOwner!=0),directfx::parkedLow.load(),directfx::parkedHigh.load(),bassRoutes,alRoutes,int(parkedRoute.route>0),directfx::parkedPan.load());
+    std::fprintf(file,"  commonMixer bassBlocks=%u openalBlocks=%u cachedOpenALSamples=%u\n",
+        externalBlocks[0].load(),externalBlocks[1].load(),al3d::cachedSamples);
     std::fprintf(file,"  SDK directSimulation=%d directFactory=%d reverb=%d ambisonicsDecoder=%d HRTF=%d DopplerHook=%d radioHook=%d\n",
         int(live::started),int(directfx::ready.load() && directfx::activation!=INVALID_HANDLE_VALUE),int(sdkReverbReady.load()),
         int(fieldReady.load()),int(hrtfReady.load()),int(alternativePitch),int(radioHook));
@@ -1820,9 +1049,14 @@ void writeStatus(bool force=false){
         injury.amount,injury.fade,int(injury.bypass),int(gameOutput::live()));
     std::fprintf(file,"  injuryMix endpointHook=%d clients=%u packets=%u steamTail=%d stemUnderruns=%u\n",
         int(gameOutput::hooked.load()),gameOutput::wrapped.load(),gameOutput::packets.load(),int(gameOutput::hasSDK.load()),gameOutput::underruns.load());
-    std::fprintf(file,"  propagation materials=1 volumeSampling=1 routing=1 airAbsorption=1 directivity=1 directOcclusion=%d roomRadius=%.1f sourceRadius=%.1f fieldRadius=%d worldRange=%.2f speechRange=%.2f\n",
-        int(directOcclusion),probeRadius,sourceRadius,fieldRadius.load(),rangeScale.load(),speechRangeScale.load());
-    std::fprintf(file,"  mixer queueUnderruns=%u limitedBlocks=%u\n",queueUnderruns.load(),limitedBlocks.load());
+    std::fprintf(file,"  propagation materials=1 volumeSampling=1 routing=1 airAbsorption=%d directivity=1 directOcclusion=%d roomRadius=%.1f sourceRadius=%.1f fieldRadius=%d worldRange=%.2f speechRange=%.2f\n",
+        int(airAbsorption.load()),int(directOcclusion),probeRadius,sourceRadius,fieldRadius.load(),rangeScale.load(),speechRangeScale.load());
+    std::fprintf(file,"  recovery reserveMs=%u reduced=%d overloads=%u invalidBlocks=%u rendered=%u audible=%u rejected=%u\n",
+        gameOutput::reserveMs.load(),int(reduced.load()),overloads.load(),invalidBlocks.load(),
+        rendered.load(),audible.load(),rejected.load());
+    constexpr const char* modes[]={"offline","game","wasapi-shared","waveOut"};
+    std::fprintf(file,"  mixer output=%s rate=%d float=1 bufferMs=%u queueUnderruns=%u limitedBlocks=%u\n",
+        modes[outputMode.load()],Room::rate,gameOutput::bufferMs.load(),queueUnderruns.load(),limitedBlocks.load());
     std::fclose(file);
 }
 void loadSettings(){
@@ -1831,7 +1065,7 @@ void loadSettings(){
     if(logging && !wasLogging){
         logPath=iniPath.substr(0,iniPath.size()-4)+L".log";
         if(FILE* file=_wfopen(logPath.c_str(),L"w")){
-            std::fputs("Rebound.SA 0.72\nStatus every 5 seconds. Counters are cumulative for this game session.\n",file);
+            std::fputs("Rebound.SA 0.74\nStatus every 5 seconds. Counters are cumulative for this game session.\n",file);
             std::fclose(file);
         }
     }
@@ -1877,6 +1111,8 @@ void loadSettings(){
     wallEcho=option(L"Effects",L"Echo",option(L"Propagation",L"WallEcho",1,1),1);
     lateReverb=option(L"Effects",L"Reverb",1,1);
 
+    gameOutput::bufferMs=std::max(16,option(L"Audio",L"BufferMs",32,96));
+    airAbsorption=option(L"Propagation",L"AirAbsorption",1,1);
     directOcclusion=option(L"Propagation",L"DirectOcclusion",1,1);
 
     headphones=option(L"Spatial",L"Headphones",1,1);
@@ -1938,18 +1174,16 @@ void __fastcall restartSoundEffects(uintptr_t engine,void*){
     for(int i=0;i<64;++i){
         auto& v=voices[i];
         if(v.buffer){v.buffer->Release();v={};}
-        sources[i]={};losses[i]=sends[i]=pans[i]=shadows[i]=0;
-        airDistance[i]=wallEq[i]=emissionDb[i]=sourceRoom[i]=farReturn[i]=0;
+        sources[i]={};losses[i]=0;
+        airDistance[i]=wallEq[i]=emissionDb[i]=0;
         spatialVoice[i]=0;engineVoice[i]=ambientVoice[i]=speech[i]=healthAudio::cjVoice[i]=false;
-        entranceAccess[i]=outdoorAudible[i]=wallPanOffset[i]=tunnelConnection[i]=surfaceWeight[i]=0.f;
-        emitterRoofPercent[i]=0;
         waterSources[i]={};immersion::source[i]=0.f;immersion::drowning[i]=false;
         directfx::controls[i].neutral();
     }
     retiredField={};retiredBus={};
     ++sceneGeneration;
-    parkedRadio(false,0);bass3d::tick(false,GetTickCount());al3d::tick(false,GetTickCount());
     ReleaseSRWLockExclusive(&voiceLock);
+    parkedRadio(false,0);bass3d::tick(false,GetTickCount());al3d::tick(false,GetTickCount());
     AcquireSRWLockExclusive(&sceneLock);sceneView=SceneView{};ReleaseSRWLockExclusive(&sceneLock);
     // Attachment flags describe a real buffer and are replaced on allocation.
     for(int i=0;i<64;++i){
@@ -1962,11 +1196,13 @@ void __fastcall restartSoundEffects(uintptr_t engine,void*){
     warmBanks=true;
 }
 void updateAcoustics() {
-    gameThread=GetCurrentThreadId();
-    externalAudio::scan(GetTickCount());
+    if(gameThread.load()!=GetCurrentThreadId())gameThread=GetCurrentThreadId();
+    DWORD now=GetTickCount();
+    externalAudio::scan(now);
     static bool reloadHeld=false;
-    DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
-    bool pressed=pid==GetCurrentProcessId() && (GetAsyncKeyState(reloadKey)&0x8000);
+    DWORD pid=0;
+    if(GetAsyncKeyState(reloadKey)&0x8000)GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+    bool pressed=pid && pid==GetCurrentProcessId();
     if(pressed && !reloadHeld)loadSettings();
     reloadHeld=pressed;
     static bool started=false;
@@ -1981,7 +1217,7 @@ void updateAcoustics() {
         HANDLE h=CreateThread(nullptr,0,worker,nullptr,0,nullptr);
         if (h) {CloseHandle(h);started=true;}
     }
-    DWORD now=GetTickCount();lastFrame=now;static DWORD last=now-100;
+    lastFrame=now;static DWORD last=now-100;
     bool paused=read<BYTE>(0xBA67A4)||read<BYTE>(0xB7CB48)||read<BYTE>(0xB7CB49);
     auto ped=paused?uintptr_t{}:reinterpret_cast<uintptr_t(__cdecl*)(int)>(0x56E210)(-1);
 
@@ -2062,17 +1298,20 @@ bool matches(uintptr_t addr,const char* sig,size_t size) {
 using GameDeviceCreate=HRESULT(WINAPI*)(LPCGUID,IDirectSound**,IUnknown*);
 HRESULT WINAPI createGameDevice(LPCGUID device,IDirectSound** out,IUnknown* outer){
     gameOutput::arm(pluginDirectory()+L"phonon.dll");
-    gameOutput::opening=true;
+    gameOutput::opening=GetCurrentThreadId();
     auto original=read<GameDeviceCreate>(0x85801c);
     HRESULT h=original(device,out,outer);
-    gameOutput::opening=false;
+    gameOutput::opening=0;
     return h;
 }
 void install(HMODULE mod) {
     constexpr uintptr_t audio=0x4f10af, tick=0x53e98b;
-    if (uintptr_t(GetModuleHandleW(nullptr))!=0x400000 ||
-        !matches(audio,"\x6a\x00\x6a\x00\x50\xff\x51\x30",8) || !matches(tick,"\xe8",1) ||
-        !matches(tick+5,"\x8b\x15\x38\x70\xc1\x00\x52",7)) return;
+    constexpr uintptr_t createSite=0x4F0DB6;
+    if(uintptr_t(GetModuleHandleW(nullptr))!=0x400000 || !matches(tick,"\xe8",1) ||
+       !matches(tick+5,"\x8b\x15\x38\x70\xc1\x00\x52",7))return;
+    const bool nativePlay=matches(audio,"\x6a\x00\x6a\x00\x50\xff\x51\x30",8);
+    const bool nativeCreate=matches(createSite,"\x8b\x08\x50\xff\x51\x0c",6);
+    if(!nativePlay && !nativeCreate)return;
     // The audio service can already have a compatible wrapper. Validate the
     // resolved call target, independent of hooks on the preceding game tick.
     const auto serviceTarget=tick+5+read<int32_t>(tick+1);
@@ -2081,13 +1320,11 @@ void install(HMODULE mod) {
        target.State!=MEM_COMMIT || (target.Protect&PAGE_GUARD) ||
        !(target.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY)))
         return;
-    for (uintptr_t site:volumeCalls) {
-        if (!matches(site,"\xe8",1) || site+5+read<int32_t>(site+1)!=0x4D8870) return;
-    }
-    for(uintptr_t site:positionCalls)
-        if(!matches(site,"\xe8",1) || site+5+read<int32_t>(site+1)!=0x4D8920)return;
-    constexpr uintptr_t createSite=0x4F0DB6;
-    if(!matches(createSite,"\x8b\x08\x50\xff\x51\x0c",6))return;
+    // A replacement at one call site must not disable unrelated processing.
+    // Leave foreign instructions and destinations exactly as they are.
+    auto nativeCall=[](uintptr_t site,uintptr_t callee){
+        return matches(site,"\xe8",1) && site+5+read<int32_t>(site+1)==callee;
+    };
     wchar_t path[MAX_PATH];DWORD n=GetModuleFileNameW(mod,path,MAX_PATH);
     if (!n || n>=MAX_PATH || n<4) return;
     wcscpy(path+n-4,L".ini");
@@ -2097,10 +1334,10 @@ void install(HMODULE mod) {
 
     nextAudioService=reinterpret_cast<AudioService>(serviceTarget);
     auto a=reinterpret_cast<BYTE*>(audio),t=reinterpret_cast<BYTE*>(tick);
-    DWORD oldA,oldT,tmp,oldV;
+    DWORD oldA{},oldT,tmp,oldV;
     auto volumePage=reinterpret_cast<void*>(volumeCalls[0]);
-    if (!VirtualProtect(a,8,PAGE_EXECUTE_READWRITE,&oldA)) return;
-    if (!VirtualProtect(volumePage,0x600,PAGE_EXECUTE_READWRITE,&oldV)) {VirtualProtect(a,8,oldA,&tmp);return;}
+    if(nativePlay && !VirtualProtect(a,8,PAGE_EXECUTE_READWRITE,&oldA))return;
+    if (!VirtualProtect(volumePage,0x600,PAGE_EXECUTE_READWRITE,&oldV)) {if(nativePlay)VirtualProtect(a,8,oldA,&tmp);return;}
     if (VirtualProtect(t,5,PAGE_EXECUTE_READWRITE,&oldT)) {
         HMODULE pinned;
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -2206,17 +1443,17 @@ void install(HMODULE mod) {
             }
             BYTE patch[]={0x56,0x50,0xe8,0,0,0,0,0x90};
             uint32_t disp=uintptr_t(play)-(audio+7);
-            memcpy(patch+3,&disp,4);memcpy(a,patch,8);
+            if(nativePlay){memcpy(patch+3,&disp,4);memcpy(a,patch,8);}
             disp=uintptr_t(serviceAudio)-(tick+5);memcpy(t+1,&disp,4);
-            for (uintptr_t site:volumeCalls) {
+            for(uintptr_t site:volumeCalls)if(nativeCall(site,0x4D8870)){
                 disp=uintptr_t(sourceVolume)-(site+5);
                 memcpy(reinterpret_cast<void*>(site+1),&disp,4);
             }
-            for(uintptr_t site:positionCalls){
+            for(uintptr_t site:positionCalls)if(nativeCall(site,0x4D8920)){
                 disp=uintptr_t(sourcePosition)-(site+5);
                 memcpy(reinterpret_cast<void*>(site+1),&disp,4);
             }
-            {
+            if(nativeCreate){
                 BYTE code[]={0x50,0xe8,0,0,0,0};
                 disp=uintptr_t(createSpatial)-(createSite+6);
                 memcpy(code+2,&disp,4);memcpy(reinterpret_cast<void*>(createSite),code,sizeof(code));
@@ -2227,7 +1464,7 @@ void install(HMODULE mod) {
         VirtualProtect(t,5,oldT,&tmp);
     }
     VirtualProtect(volumePage,0x600,oldV,&tmp);
-    VirtualProtect(a,8,oldA,&tmp);
+    if(nativePlay)VirtualProtect(a,8,oldA,&tmp);
 }
 }
 BOOL WINAPI DllMain(HMODULE mod,DWORD reason,LPVOID) {

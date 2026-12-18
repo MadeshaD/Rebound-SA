@@ -144,7 +144,7 @@ static void sampleFormats(){
 }
 static void limiterSanity(){
     WetLimiter<8> limiter;
-    WetLimiter<8>::Block samples{};short out[16]{};
+    WetLimiter<8>::Block samples{};float out[16]{};
     samples[0]=NAN;samples[1]=INFINITY;samples[2]=-.7f;samples[3]=.7f;
     limiter.process(samples,out);samples.fill(0);limiter.process(samples,out);
     assert(out[0]==0 && out[1]==0 && out[2]<0 && out[3]>0);

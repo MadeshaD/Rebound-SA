@@ -5,9 +5,11 @@
 // Eight mutually coupled delay lines, orthogonal Householder feedback,
 // first-order high-frequency damping. Decay is selected from the measured room dimensions.
 struct Room {
-    static constexpr int rate=32000;
+    static constexpr int rate=48000,frames=rate*8/1000;
+    // Preserve the original delay times, including the long tunnel response.
+    static constexpr unsigned scaled(unsigned n){return (n*rate+16000)/32000;}
     int delays[8]={397,461,541,613,719,811,907,1013};
-    std::array<std::array<float,2797>,8> lines{};
+    std::array<std::array<float,4196>,8> lines{};
     int pos[8]{};
     float low[8]{}, feedback[8]{};
     int decay=0;
@@ -16,6 +18,7 @@ struct Room {
             constexpr int tunnel[8]={1031,1201,1423,1627,1877,2129,2477,2797};
             for (int i=0;i<8;i++) delays[i]=tunnel[i];
         }
+        for(int& delay:delays)delay=scaled(delay);
         setDecay(450);
     }
     void clear() {
@@ -31,7 +34,7 @@ struct Room {
         float y[8],sum=0;
         for (int i=0;i<8;i++) {
             y[i]=lines[i][pos[i]];
-            low[i]+=0.36f*(y[i]-low[i]);
+            low[i]+=0.25735f*(y[i]-low[i]);
             if (std::abs(low[i])<1e-18f) low[i]=0;
             sum+=low[i];
         }

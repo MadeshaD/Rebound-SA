@@ -19,7 +19,7 @@ public:
 };
 
 struct ReturnDiffusion {
-    ReturnAllpass<47> first;
-    ReturnAllpass<101> second;
+    ReturnAllpass<71> first;
+    ReturnAllpass<151> second;
     float echo(float x){return second.sample(first.sample(x,.71f),.74f);}
 };

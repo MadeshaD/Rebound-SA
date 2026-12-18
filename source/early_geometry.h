@@ -19,8 +19,8 @@ inline bool bouncePoint(Vec ear,Vec source,Vec plane,Vec normal,Vec& point){
     return true;
 }
 inline Arrival arrival(float travelled,float straight,float gain,float pan){
-    float samples=(travelled-straight)*(32000.f/343.f);
-    if(!std::isfinite(samples) || samples<-.1f || samples>16000.f)return {};
+    float samples=(travelled-straight)*(Room::rate/343.f);
+    if(!std::isfinite(samples) || samples<-.1f || samples>Room::rate*.5f)return {};
     return {unsigned(std::max(0.f,std::round(samples))),gain,std::clamp(pan,-1.f,1.f)};
 }
 // Nearby reflections of a continuous loop can sweep through many phases of the
@@ -31,7 +31,7 @@ struct NearWallDelay {
     bool held{};
     void update(Arrival& path,bool looping,bool restart,int stretch){
         if(restart || !looping || path.gain<=0.f){held=false;return;}
-        const unsigned nearLimit=unsigned(800*stretch/100); // 25 ms before stretch
+        const unsigned nearLimit=unsigned(Room::rate/40*stretch/100); // 25 ms before stretch
         if(path.delay>nearLimit+nearLimit/4){held=false;return;}
         if(!held && path.delay<=nearLimit){samples=path.delay;held=true;}
         if(held)path.delay=samples;
@@ -39,20 +39,20 @@ struct NearWallDelay {
 };
 // Scatter into the future so a short source can finish before its echo arrives.
 struct ArrivalQueue {
-    float stereo[65536][2]{};
+    float stereo[131072][2]{};
     unsigned head{};
-    void add(unsigned i,Arrival a,float x){
-        if(a.gain<=0)return;
+    void add(unsigned i,const Arrival& a,float x){
+        if(a.gain<=0 || a.delay+i>=131072)return;
         float value=x*a.gain;
-        auto& pair=stereo[(head+i+a.delay)&65535];
+        auto& pair=stereo[(head+i+a.delay)&131071];
         pair[0]+=value*(1-a.pan)*.5f;pair[1]+=value*(1+a.pan)*.5f;
     }
     void drain(float* out,unsigned frames){
         for(unsigned i=0;i<frames;i++){
-            auto& pair=stereo[(head+i)&65535];
+            auto& pair=stereo[(head+i)&131071];
             out[2*i]=pair[0];out[2*i+1]=pair[1];pair[0]=pair[1]=0;
         }
-        head=(head+frames)&65535;
+        head=(head+frames)&131071;
     }
 };
 

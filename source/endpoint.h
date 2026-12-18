@@ -8,11 +8,12 @@
 #include "injury_steam.h"
 
 namespace gameOutput {
-inline StemQueue stems;
-inline std::atomic<DWORD> heartbeat{},auxiliaryThread{};
-inline std::atomic<bool> online{},opening{},hooked{},hasSDK{};
+static StemQueue stems;
+inline std::atomic<DWORD> heartbeat{},auxiliaryThread{},opening{};
+inline std::atomic<bool> online{},hooked{},hasSDK{};
 inline std::atomic<unsigned> wrapped{},packets{},underruns{};
-inline std::atomic<unsigned> fillGoal{1024};
+inline std::atomic<unsigned> bufferMs{32},reserveMs{},fillGoal{Room::frames*4};
+inline unsigned targetFrames(){return bufferMs.load()*(Room::rate/1000);}
 inline HANDLE demand{};
 inline std::wstring sdkPath;
 inline SRWLOCK consumer=SRWLOCK_INIT;
@@ -52,18 +53,22 @@ class Render final:public IAudioRenderClient {
             if(owner && owner!=this && !expired){ReleaseSRWLockExclusive(&consumer);return flags;}
             owner=this;stems.discard();primed=false;program.reset(sdk);
         }
-        fillGoal=std::clamp(unsigned(std::ceil(n*(32000./fmt.rate)))+512u,1024u,12000u);
-        heartbeat=now;hasSDK=sdk.api.effect!=nullptr;online=true;++packets;signal();
+        constexpr unsigned lookahead=2*Room::frames;
+        unsigned request=unsigned(std::ceil(n*(double(Room::rate)/fmt.rate)));
+        unsigned reserve=reserveMs.load()*(Room::rate/1000);
+        auto goal=std::min(15000u,std::max(targetFrames(),request+lookahead)+reserve);
+        if(goal!=fillGoal.load())fillGoal=goal;
+        heartbeat=now;hasSDK=sdk.api.effect!=nullptr;online=true;++packets;
         auto state=healthAudio::snapshot();
         unsigned nextEpoch=healthAudio::stateVersion.load();
         if(nextEpoch!=epoch){program.reset(sdk);stems.discard();primed=false;epoch=nextEpoch;}
         if(!sdk.api.effect)state={};
         program.prepare(state,fmt.channels,sdk);
-        if(!primed && stems.size()>=512)primed=true;
+        if(!primed && stems.size()>=std::min(goal,std::max(request+1,lookahead)+reserve))primed=true;
         bool missing=false,audible=false;
         const bool silent=bool(flags&AUDCLNT_BUFFERFLAGS_SILENT);
         const float master=healthAudio::master.load();
-        const double step=32000./fmt.rate;
+        const double step=double(Room::rate)/fmt.rate;
         const unsigned stride=fmt.bytes();
         for(unsigned i=0;i<n;i++){
             Stems s{};
@@ -130,7 +135,7 @@ using ActivateFn=HRESULT (STDMETHODCALLTYPE*)(IMMDevice*,REFIID,DWORD,PROPVARIAN
 inline ActivateFn original{};
 inline bool gameCaller(){
     if(GetCurrentThreadId()==auxiliaryThread.load())return false;
-    if(opening.load())return true;
+    if(opening.load()==GetCurrentThreadId())return true;
     // Device recovery can occur later on the DirectSound thread. Front-end
     // waveOut and other audio clients in the process must remain outside.
     void* stack[16]{};
